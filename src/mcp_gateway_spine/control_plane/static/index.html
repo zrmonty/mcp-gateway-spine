@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MCP Gateway Spine — Control Plane</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="6" height="5" rx="1"></rect>
+            <rect x="3" y="15" width="6" height="5" rx="1"></rect>
+            <rect x="15" y="9.5" width="6" height="5" rx="1"></rect>
+            <path d="M9 6.5h2.5v11H9"></path>
+            <path d="M11.5 12H15"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">Gateway Spine</div>
+          <div class="brand-sub mono" id="brand-version">MCP v2 · loading</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" role="tablist" aria-orientation="vertical">
+        <button class="nav-item active" data-view="topology" role="tab" aria-selected="true">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="5" cy="12" r="2.5"></circle>
+            <circle cx="12" cy="12" r="2.5"></circle>
+            <circle cx="19" cy="6" r="2.5"></circle>
+            <circle cx="19" cy="18" r="2.5"></circle>
+            <path d="M7.5 12h2M14.2 10.7l2.6-3.2M14.2 13.3l2.6 3.2"></path>
+          </svg>
+          <span>Topology</span>
+        </button>
+
+        <button class="nav-item" data-view="catalog" role="tab" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="6" rx="1.5"></rect>
+            <rect x="3" y="14" width="18" height="6" rx="1.5"></rect>
+            <path d="M7 7h.01M7 17h.01M11 7h6M11 17h6"></path>
+          </svg>
+          <span>Upstreams &amp; Catalog</span>
+        </button>
+
+        <button class="nav-item" data-view="policies" role="tab" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l7 3v5c0 4.8-3 8.8-7 10-4-1.2-7-5.2-7-10V6l7-3z"></path>
+            <path d="M9.5 12.2l1.8 1.8 3.4-3.8"></path>
+          </svg>
+          <span>Policies &amp; Guardrails</span>
+        </button>
+
+        <button class="nav-item" data-view="audit" role="tab" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6h16M4 12h16M4 18h10"></path>
+          </svg>
+          <span>Audit &amp; Traces</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="endpoint-box">
+          <div class="endpoint-label">Streamable HTTP Endpoint</div>
+          <div class="endpoint-row">
+            <code class="mono" id="mcp-endpoint-url">/mcp</code>
+            <button class="btn-icon" id="copy-endpoint-btn" title="Copy MCP endpoint URL" aria-label="Copy MCP endpoint URL">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="11" height="11" rx="1.5"></rect>
+                <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="sidebar-meta">
+          <span class="meta-label">Hot Reload</span>
+          <span class="mono" id="hot-reload-status">—</span>
+        </div>
+        <div class="sidebar-meta">
+          <span class="meta-label">Uptime</span>
+          <span class="mono tabular" id="gateway-uptime">0s</span>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn-icon mobile-nav-toggle" id="mobile-nav-btn" aria-label="Toggle navigation">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+          <h1 class="page-title" id="page-title">Spine Topology</h1>
+        </div>
+
+        <div class="topbar-right">
+          <div class="status-cluster">
+            <span class="status-pill ok" id="pill-health">
+              <span class="dot"></span>
+              <span>Healthy</span>
+            </span>
+            <span class="status-pill neutral mono tabular" id="pill-upstreams">0/0 Upstreams</span>
+            <span class="status-pill neutral mono" id="pill-policy-mode">mode: enforce</span>
+            <span class="status-pill live" id="pill-sse">
+              <span class="dot"></span>
+              <span>SSE Live</span>
+            </span>
+          </div>
+
+          <div class="topbar-actions">
+            <button class="btn btn-secondary" id="btn-reload-config">Reload Config</button>
+            <button class="btn btn-secondary" id="btn-save-config">Save YAML</button>
+            <button class="btn-icon" id="btn-theme-toggle" title="Toggle light/dark theme" aria-label="Toggle theme">
+              <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- VIEW 1: TOPOLOGY -->
+        <section class="view active" id="view-topology">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Live Request Spine</h2>
+                <p class="panel-desc">Real-time MCP traffic flow across resilience, policy, redaction, and upstream federation stages. Click any stage or server to inspect.</p>
+              </div>
+              <div class="panel-actions">
+                <span class="mono muted" id="topology-separator">sep: __</span>
+              </div>
+            </div>
+            <div class="spine-diagram-wrap" id="spine-diagram-wrap">
+              <div class="skeleton skeleton-diagram"></div>
+            </div>
+            <div class="inspector-strip hidden" id="upstream-inspector-strip"></div>
+          </div>
+
+          <div class="metric-strip" id="topology-metric-strip">
+            <div class="metric-cell">
+              <span class="metric-label">Total Requests</span>
+              <span class="metric-val mono tabular" id="kpi-total">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Success Rate</span>
+              <span class="metric-val mono tabular" id="kpi-success-rate">—</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Blocked / Limited</span>
+              <span class="metric-val mono tabular" id="kpi-blocked">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Redactions Applied</span>
+              <span class="metric-val mono tabular accent-purple" id="kpi-redactions">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Latency p50 / p95</span>
+              <span class="metric-val mono tabular" id="kpi-latency">0 / 0 ms</span>
+            </div>
+          </div>
+
+          <div class="split-grid topology-bottom">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">60-Second Throughput</h2>
+                  <p class="panel-desc">Per-second request breakdown (OK, blocked, error)</p>
+                </div>
+                <div class="legend-row">
+                  <span class="legend-item"><i class="swatch ok"></i>OK</span>
+                  <span class="legend-item"><i class="swatch warn"></i>Blocked</span>
+                  <span class="legend-item"><i class="swatch err"></i>Error</span>
+                </div>
+              </div>
+              <div class="chart-wrap" id="throughput-chart-wrap"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Upstream Health Matrix</h2>
+                  <p class="panel-desc">Per-server status, circuit breaker state, and latencies</p>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Server</th>
+                      <th>Transport</th>
+                      <th>Status</th>
+                      <th>Circuit</th>
+                      <th class="num">Reqs</th>
+                      <th class="num">p95</th>
+                      <th class="num">Ping</th>
+                    </tr>
+                  </thead>
+                  <tbody id="topology-upstream-tbody">
+                    <tr><td colspan="7"><div class="skeleton skeleton-row"></div></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: UPSTREAMS & CATALOG -->
+        <section class="view" id="view-catalog">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Registered Upstream Servers</h2>
+                <p class="panel-desc">Manage stdio, Streamable HTTP, and SSE MCP server connections and circuit breakers.</p>
+              </div>
+              <div class="panel-actions">
+                <button class="btn btn-primary" id="btn-toggle-register">Register Upstream</button>
+              </div>
+            </div>
+
+            <form class="inline-form hidden" id="register-upstream-form">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Server Name</span>
+                  <input type="text" name="name" placeholder="github-tools" required pattern="[a-zA-Z0-9_-]+" />
+                </label>
+                <label class="field">
+                  <span>Namespace</span>
+                  <input type="text" name="namespace" placeholder="github (defaults to name)" pattern="[a-zA-Z0-9_-]*" />
+                </label>
+                <label class="field">
+                  <span>Transport</span>
+                  <select name="transport" id="reg-transport">
+                    <option value="stdio">stdio</option>
+                    <option value="streamable_http">streamable_http</option>
+                    <option value="sse">sse</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Timeout (seconds)</span>
+                  <input type="number" name="timeout_seconds" value="15" min="1" max="300" step="0.5" />
+                </label>
+                <label class="field field-stdio">
+                  <span>Command</span>
+                  <input type="text" name="command" placeholder="uvx or ${PYTHON}" />
+                </label>
+                <label class="field field-stdio">
+                  <span>Args (space-separated)</span>
+                  <input type="text" name="args" placeholder="-m my_mcp_server" />
+                </label>
+                <label class="field field-remote hidden">
+                  <span>Endpoint URL</span>
+                  <input type="url" name="url" placeholder="http://127.0.0.1:8101/mcp" />
+                </label>
+                <label class="field field-remote hidden">
+                  <span>Headers (JSON)</span>
+                  <input type="text" name="headers" placeholder='{"Authorization": "Bearer ..."}' />
+                </label>
+                <label class="field field-span-2">
+                  <span>Description</span>
+                  <input type="text" name="description" placeholder="Optional server description" />
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" id="btn-cancel-register">Cancel</button>
+                <button type="submit" class="btn btn-primary">Connect &amp; Register</button>
+              </div>
+            </form>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Server / Namespace</th>
+                    <th>Transport</th>
+                    <th>Target</th>
+                    <th>Capabilities</th>
+                    <th>Status</th>
+                    <th>Circuit</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="servers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="split-grid catalog-split">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Federated Catalog</h2>
+                  <p class="panel-desc">Select a tool to inspect its schema and invoke it in the Spine Playground.</p>
+                </div>
+                <div class="tab-pills" id="catalog-kind-tabs">
+                  <button class="tab-pill active" data-kind="tools">Tools</button>
+                  <button class="tab-pill" data-kind="resources">Resources</button>
+                  <button class="tab-pill" data-kind="prompts">Prompts</button>
+                </div>
+              </div>
+              <div class="toolbar">
+                <input type="search" id="catalog-search" class="input-search" placeholder="Filter by tool name, server, or description..." />
+                <select id="catalog-server-filter" class="input-select">
+                  <option value="">All servers</option>
+                </select>
+              </div>
+              <div class="catalog-list" id="catalog-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Spine Tool Playground</h2>
+                  <p class="panel-desc">Calls execute through the live Rate Limiter, Policy, Redactor, and Circuit Breaker pipeline.</p>
+                </div>
+              </div>
+              <form class="playground-form" id="playground-form">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Federated Tool Name</span>
+                    <input type="text" id="pg-tool-name" class="mono" placeholder="salesforce__get_household_id" required />
+                  </label>
+                  <label class="field">
+                    <span>Client ID</span>
+                    <input type="text" id="pg-client-id" class="mono" value="advisor-copilot" placeholder="advisor-copilot" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Arguments (JSON)</span>
+                  <textarea id="pg-arguments" class="mono code-area" rows="5">{}</textarea>
+                </label>
+                <div class="playground-schema muted mono" id="pg-schema-hint">Select a tool from the catalog to inspect required parameters and annotations.</div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary" id="pg-submit-btn">Invoke via Spine</button>
+                </div>
+              </form>
+
+              <div class="playground-result hidden" id="playground-result"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: POLICIES & GUARDRAILS -->
+        <section class="view" id="view-policies">
+          <div class="split-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Policy &amp; Resilience Controls</h2>
+                  <p class="panel-desc">Switch between active enforcement and shadow auditing, or tune live rate limits and circuit breakers.</p>
+                </div>
+              </div>
+              <form id="resilience-policy-form" class="stacked-form">
+                <div class="control-row">
+                  <label class="field">
+                    <span>Policy Enforcement Mode</span>
+                    <select id="pol-mode">
+                      <option value="enforce">enforce (block violations)</option>
+                      <option value="audit_only">audit_only (log shadow violations)</option>
+                    </select>
+                  </label>
+                  <label class="toggle-field">
+                    <input type="checkbox" id="pol-block-destructive" />
+                    <span>Block destructive tools (destructiveHint / patterns)</span>
+                  </label>
+                </div>
+
+                <div class="form-grid three-col">
+                  <label class="field">
+                    <span>Global RPM / Burst</span>
+                    <div class="dual-input">
+                      <input type="number" id="rl-global-rpm" min="1" step="1" />
+                      <input type="number" id="rl-global-burst" min="1" step="1" />
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>Per-Client RPM / Burst</span>
+                    <div class="dual-input">
+                      <input type="number" id="rl-client-rpm" min="1" step="1" />
+                      <input type="number" id="rl-client-burst" min="1" step="1" />
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>Per-Server RPM / Burst</span>
+                    <div class="dual-input">
+                      <input type="number" id="rl-server-rpm" min="1" step="1" />
+                      <input type="number" id="rl-server-burst" min="1" step="1" />
+                    </div>
+                  </label>
+                </div>
+
+                <div class="form-grid three-col">
+                  <label class="field">
+                    <span>CB Failure Threshold</span>
+                    <input type="number" id="cb-threshold" min="1" max="100" />
+                  </label>
+                  <label class="field">
+                    <span>CB Recovery Timeout (s)</span>
+                    <input type="number" id="cb-recovery" min="0.5" step="0.5" />
+                  </label>
+                  <label class="toggle-field">
+                    <input type="checkbox" id="rl-enabled" />
+                    <span>Rate Limiter Enabled</span>
+                  </label>
+                </div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Apply Controls</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Policy Simulator</h2>
+                  <p class="panel-desc">Dry-run any client/server/tool request against active policy rules and argument guards.</p>
+                </div>
+              </div>
+              <form id="policy-sim-form" class="stacked-form">
+                <div class="form-grid">
+                  <label class="field">
+                    <span>Client ID</span>
+                    <input type="text" id="sim-client" class="mono" value="untrusted-agent" />
+                  </label>
+                  <label class="field">
+                    <span>Server</span>
+                    <input type="text" id="sim-server" class="mono" value="orion" />
+                  </label>
+                  <label class="field">
+                    <span>Tool Name</span>
+                    <input type="text" id="sim-tool" class="mono" value="rebalance_household_accounts" />
+                  </label>
+                  <label class="field">
+                    <span>Method</span>
+                    <select id="sim-method">
+                      <option value="tools/call">tools/call</option>
+                      <option value="resources/read">resources/read</option>
+                      <option value="prompts/get">prompts/get</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Arguments (JSON)</span>
+                  <textarea id="sim-args" class="mono code-area" rows="3">{"household_id": "HH-001042", "model_id": "MOD-GROWTH-60-40"}</textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary">Simulate Evaluation</button>
+                </div>
+              </form>
+              <div class="sim-output hidden" id="sim-output"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Access Policy Rules</h2>
+                <p class="panel-desc">Ordered allow/deny rules evaluated first-match-wins before destructive and argument guards.</p>
+              </div>
+              <div class="panel-actions">
+                <button class="btn btn-secondary" id="btn-toggle-add-rule">+ Add Rule</button>
+              </div>
+            </div>
+
+            <form class="inline-form hidden" id="add-rule-form">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Rule Name</span>
+                  <input type="text" name="name" placeholder="allow-ops-restart-sre" required />
+                </label>
+                <label class="field">
+                  <span>Action</span>
+                  <select name="action">
+                    <option value="deny">deny</option>
+                    <option value="allow">allow</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Client Pattern</span>
+                  <input type="text" name="client_pattern" value="*" class="mono" />
+                </label>
+                <label class="field">
+                  <span>Server Pattern</span>
+                  <input type="text" name="server_pattern" value="*" class="mono" />
+                </label>
+                <label class="field">
+                  <span>Tool Pattern</span>
+                  <input type="text" name="tool_pattern" value="*" class="mono" />
+                </label>
+                <label class="field">
+                  <span>Method</span>
+                  <input type="text" name="method" value="tools/call" class="mono" />
+                </label>
+                <label class="field field-span-2">
+                  <span>Description</span>
+                  <input type="text" name="description" placeholder="Rule rationale" />
+                </label>
+                <label class="toggle-field">
+                  <input type="checkbox" name="allow_destructive" />
+                  <span>Allow Destructive Tools</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" id="btn-cancel-add-rule">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Rule</button>
+              </div>
+            </form>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>Action</th>
+                    <th>Client</th>
+                    <th>Server</th>
+                    <th>Tool</th>
+                    <th>Method</th>
+                    <th>Override Destructive</th>
+                    <th>Enabled</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="policy-rules-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="split-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Redaction Detectors</h2>
+                  <p class="panel-desc">Enable or disable built-in secret and PII detectors applied to MCP payloads.</p>
+                </div>
+                <div class="panel-actions">
+                  <button class="btn btn-primary" id="btn-save-guardrails">Save Guardrails</button>
+                </div>
+              </div>
+              <div class="guardrail-toggles">
+                <label class="toggle-field"><input type="checkbox" id="gr-enabled" /><span>Guardrails Enabled</span></label>
+                <label class="toggle-field"><input type="checkbox" id="gr-inputs" /><span>Redact Request Inputs</span></label>
+                <label class="toggle-field"><input type="checkbox" id="gr-outputs" /><span>Redact MCP Outputs</span></label>
+              </div>
+              <div class="detector-grid" id="detector-grid"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Live Redaction Sandbox</h2>
+                  <p class="panel-desc">Test secrets, regex rules, and Microsoft Presidio NLP entities against the live RedactionEngine.</p>
+                </div>
+              </div>
+              <form id="redaction-sandbox-form" class="stacked-form">
+                <label class="field">
+                  <span>Sample Text or Payload</span>
+                  <textarea id="sandbox-input" class="mono code-area" rows="5">Client Review Prep note for Alice Mercer in Seattle, WA (IP 203.0.113.42, email alice.mercer@example.com, SSN 123-45-6789, card 4111-1111-1111-1111) synced via AKIAIOSFODNN7EXAMPLE and Authorization: Bearer demo_token_1234567890abcd</textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary">Test Redaction</button>
+                </div>
+              </form>
+              <div class="sandbox-output hidden" id="sandbox-output"></div>
+            </div>
+          </div>
+
+          <div class="split-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">OPA (Open Policy Agent) Rego Engine</h2>
+                  <p class="panel-desc">Evaluate Rego v1 policies via embedded regopy or a remote OPA server.</p>
+                </div>
+                <div class="panel-actions">
+                  <span class="badge neutral mono" id="opa-status-badge">loading</span>
+                </div>
+              </div>
+              <form id="opa-form" class="stacked-form">
+                <div class="guardrail-toggles">
+                  <label class="toggle-field"><input type="checkbox" id="opa-enabled" /><span>OPA Enabled</span></label>
+                  <label class="field" style="min-width:140px;">
+                    <span>Mode</span>
+                    <select id="opa-mode">
+                      <option value="embedded">embedded (regopy)</option>
+                      <option value="remote">remote (OPA HTTP)</option>
+                    </select>
+                  </label>
+                  <label class="field" style="min-width:165px;">
+                    <span>Fail Mode</span>
+                    <select id="opa-fail-mode">
+                      <option value="fallback_embedded">fallback_embedded</option>
+                      <option value="closed">closed</option>
+                      <option value="open">open</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="form-grid" id="opa-remote-fields">
+                  <label class="field">
+                    <span>Remote OPA URL</span>
+                    <input type="url" id="opa-remote-url" class="mono" placeholder="http://127.0.0.1:8181" />
+                  </label>
+                  <label class="field">
+                    <span>Decision Path</span>
+                    <input type="text" id="opa-decision-path" class="mono" placeholder="mcp/gateway/decision" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Rego Policy Source (package mcp.gateway)</span>
+                  <textarea id="opa-rego-source" class="mono code-area" rows="9"></textarea>
+                </label>
+                <label class="field">
+                  <span>OPA Data Document (JSON)</span>
+                  <textarea id="opa-data-json" class="mono code-area" rows="4"></textarea>
+                </label>
+                <label class="field">
+                  <span>Test Input (JSON for Test Rego)</span>
+                  <textarea id="opa-test-input" class="mono code-area" rows="4">{
+  "method": "tools/call",
+  "client_id": "advisor-copilot",
+  "server": "orion",
+  "tool": {"name": "export_portfolio_report", "namespaced_name": "orion__export_portfolio_report", "destructive_hint": false, "read_only_hint": false},
+  "arguments": {"household_id": "HH-001042", "destination": "s3://public-bucket/client-dump.pdf"}
+}</textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="button" class="btn btn-secondary" id="btn-test-opa">Test Rego</button>
+                  <button type="submit" class="btn btn-primary">Validate &amp; Apply Rego</button>
+                </div>
+              </form>
+              <div class="sim-output hidden" id="opa-test-output"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Microsoft Presidio NLP PII Engine</h2>
+                  <p class="panel-desc">Contextual NER &amp; pattern anonymization powered by Presidio + spaCy.</p>
+                </div>
+                <div class="panel-actions">
+                  <span class="badge neutral mono" id="presidio-status-badge">loading</span>
+                </div>
+              </div>
+              <form id="presidio-form" class="stacked-form">
+                <div class="guardrail-toggles">
+                  <label class="toggle-field"><input type="checkbox" id="pr-enabled" /><span>Presidio Enabled</span></label>
+                  <label class="field" style="min-width:155px;">
+                    <span>Mode</span>
+                    <select id="pr-mode">
+                      <option value="embedded">embedded (spaCy)</option>
+                      <option value="remote">remote (HTTP)</option>
+                    </select>
+                  </label>
+                  <label class="field" style="min-width:130px;">
+                    <span>Operator</span>
+                    <select id="pr-operator">
+                      <option value="replace">replace</option>
+                      <option value="mask">mask</option>
+                      <option value="hash">hash</option>
+                      <option value="redact">redact</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>Score Threshold (0–1)</span>
+                    <input type="number" id="pr-threshold" min="0" max="1" step="0.05" />
+                  </label>
+                  <label class="field">
+                    <span>Allow List (comma-separated)</span>
+                    <input type="text" id="pr-allow-list" class="mono" placeholder="MCP, FastAPI, us-east-prod" />
+                  </label>
+                </div>
+                <div class="form-grid hidden" id="pr-remote-fields">
+                  <label class="field">
+                    <span>Remote Analyzer URL</span>
+                    <input type="url" id="pr-analyzer-url" class="mono" placeholder="http://127.0.0.1:5001" />
+                  </label>
+                  <label class="field">
+                    <span>Remote Anonymizer URL</span>
+                    <input type="url" id="pr-anonymizer-url" class="mono" placeholder="http://127.0.0.1:5002" />
+                  </label>
+                </div>
+                <div>
+                  <div class="muted" style="font-size:0.74rem;font-weight:500;margin-bottom:6px;">Active Presidio Entity Recognizers</div>
+                  <div class="detector-grid" id="pr-entities-grid"></div>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Presidio</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: AUDIT & TRACES -->
+        <section class="view" id="view-audit">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Telemetry &amp; Audit Ledger</h2>
+                <p class="panel-desc">Live Server-Sent Events audit stream and OpenTelemetry span trace records.</p>
+              </div>
+              <div class="tab-pills" id="audit-subtabs">
+                <button class="tab-pill active" data-subtab="events">Audit Stream</button>
+                <button class="tab-pill" data-subtab="traces">OTel Spans</button>
+              </div>
+            </div>
+
+            <div id="audit-events-pane">
+              <div class="toolbar">
+                <input type="search" id="audit-search" class="input-search" placeholder="Search tool, client, trace_id, correlation_id, error..." />
+                <select id="audit-status-filter" class="input-select">
+                  <option value="">All statuses</option>
+                  <option value="ok">ok</option>
+                  <option value="blocked_guardrail">blocked_guardrail</option>
+                  <option value="blocked_policy">blocked_policy</option>
+                  <option value="rate_limited">rate_limited</option>
+                  <option value="circuit_open">circuit_open</option>
+                  <option value="timeout">timeout</option>
+                  <option value="error">error</option>
+                </select>
+                <select id="audit-server-filter" class="input-select">
+                  <option value="">All servers</option>
+                </select>
+                <button class="btn btn-secondary" id="btn-toggle-sse">Pause Live</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Status</th>
+                      <th>Client</th>
+                      <th>Method</th>
+                      <th>Target</th>
+                      <th class="num">Latency</th>
+                      <th class="num">Redactions</th>
+                      <th>Outcome</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="audit-traces-pane" class="hidden">
+              <div class="toolbar">
+                <button class="btn btn-secondary" id="btn-refresh-traces">Refresh Spans</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Trace ID</th>
+                      <th>Span ID</th>
+                      <th>Operation</th>
+                      <th class="num">Duration</th>
+                      <th>Status</th>
+                      <th>Attributes</th>
+                    </tr>
+                  </thead>
+                  <tbody id="traces-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-in Audit Event Inspector Drawer -->
+  <aside class="drawer hidden" id="audit-drawer" aria-label="Audit Event Inspector">
+    <div class="drawer-header">
+      <div>
+        <h3 class="drawer-title">Audit Event Details</h3>
+        <div class="mono muted" id="drawer-event-id">—</div>
+      </div>
+      <button class="btn-icon" id="drawer-close-btn" aria-label="Close inspector">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+          <path d="M6 6l12 12M18 6l-12 12"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

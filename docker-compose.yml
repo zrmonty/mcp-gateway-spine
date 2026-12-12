@@ -1,0 +1,41 @@
+services:
+  opa:
+    image: openpolicyagent/opa:latest
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - /policies
+    volumes:
+      - ./policies:/policies:ro
+    ports:
+      - "8181:8181"
+    restart: unless-stopped
+
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:latest
+    ports:
+      - "5001:3000"
+    restart: unless-stopped
+
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:latest
+    ports:
+      - "5002:3000"
+    restart: unless-stopped
+
+  gateway:
+    build: .
+    environment:
+      - GATEWAY_OPA_MODE=remote
+      - GATEWAY_OPA_URL=http://opa:8181
+      - GATEWAY_PRESIDIO_MODE=remote
+      - GATEWAY_PRESIDIO_ANALYZER_URL=http://presidio-analyzer:3000
+      - GATEWAY_PRESIDIO_ANONYMIZER_URL=http://presidio-anonymizer:3000
+    ports:
+      - "8080:8080"
+    depends_on:
+      - opa
+      - presidio-analyzer
+      - presidio-anonymizer
+    restart: unless-stopped

@@ -1,0 +1,214 @@
+server:
+  name: mcp-gateway-spine
+  version: "0.1.0"
+  host: "127.0.0.1"
+  port: 8080
+  mcp_path: "/mcp"
+  namespace_separator: "__"
+  dns_rebinding_protection: false
+  allowed_hosts:
+    - "127.0.0.1:*"
+    - "localhost:*"
+    - "[::1]:*"
+    - "testserver"
+  allowed_origins:
+    - "http://127.0.0.1:*"
+    - "http://localhost:*"
+    - "http://[::1]:*"
+
+upstreams:
+  - name: salesforce
+    namespace: salesforce
+    transport: stdio
+    enabled: true
+    description: "Salesforce Financial Services Cloud (FSC) household & CRM endpoint (stdio)"
+    command: "${PYTHON}"
+    args:
+      - "-m"
+      - "mcp_gateway_spine.demo_servers.salesforce_stdio_server"
+    timeout_seconds: 15.0
+    health_check_interval_seconds: 20.0
+    restart_backoff_initial_seconds: 1.0
+    restart_backoff_max_seconds: 20.0
+    tags:
+      - crm
+      - salesforce
+      - fsc
+      - stdio
+
+  - name: orion
+    namespace: orion
+    transport: streamable_http
+    enabled: false
+    description: "Orion Advisor portfolio accounting, IPS drift & Financial Action Plan endpoint (Streamable HTTP)"
+    url: "${ORION_MCP_URL:-http://127.0.0.1:8101/mcp}"
+    timeout_seconds: 15.0
+    health_check_interval_seconds: 20.0
+    restart_backoff_initial_seconds: 1.0
+    restart_backoff_max_seconds: 20.0
+    tags:
+      - portfolio
+      - orion
+      - streamable-http
+
+  - name: zocks
+    namespace: zocks
+    transport: streamable_http
+    enabled: false
+    description: "Zocks meeting intelligence & Client Review Prep endpoint (Streamable HTTP)"
+    url: "${ZOCKS_MCP_URL:-http://127.0.0.1:8102/mcp}"
+    timeout_seconds: 15.0
+    health_check_interval_seconds: 20.0
+    restart_backoff_initial_seconds: 1.0
+    restart_backoff_max_seconds: 20.0
+    tags:
+      - meetings
+      - zocks
+      - streamable-http
+
+resilience:
+  rate_limits:
+    enabled: true
+    global_limit:
+      requests_per_minute: 300
+      burst: 60
+    per_client:
+      requests_per_minute: 120
+      burst: 25
+    per_server:
+      requests_per_minute: 180
+      burst: 40
+    client_overrides: {}
+    server_overrides: {}
+  circuit_breaker:
+    enabled: true
+    failure_threshold: 3
+    recovery_timeout_seconds: 15.0
+    half_open_max_calls: 1
+    trip_on_tool_error: true
+
+policies:
+  mode: enforce
+  block_destructive_tools: true
+  destructive_name_patterns:
+    - "*delete*"
+    - "*drop*"
+    - "*destroy*"
+    - "*terminate*"
+    - "*shutdown*"
+    - "*restart*"
+    - "*wipe*"
+    - "*purge*"
+    - "*rebalance*"
+  max_argument_bytes: 65536
+  max_nesting_depth: 10
+  blocked_argument_patterns:
+    - "(?i)\\.\\.(?:/|\\\\)"
+    - "(?i)\\b(?:DROP|TRUNCATE)\\s+(?:TABLE|DATABASE|SCHEMA)\\b"
+    - "(?i)\\brm\\s+-rf\\b"
+    - "(?i)(?:;|&&|\\|\\|)\\s*(?:curl|wget|bash|sh|powershell|cmd)\\b"
+  argument_rules: []
+  rules:
+    - name: allow-salesforce-household-lookup
+      description: "Explicitly allow read-only Salesforce household ID lookups for advisor clients"
+      action: allow
+      client_pattern: "*"
+      server_pattern: "salesforce"
+      tool_pattern: "get_household_id"
+      method: "tools/call"
+      allow_destructive: false
+      enabled: true
+    - name: deny-untrusted-crm-writes
+      description: "Block untrusted-agent clients from mutating Salesforce FSC records"
+      action: deny
+      client_pattern: "untrusted-*"
+      server_pattern: "salesforce"
+      tool_pattern: "update_*"
+      method: "tools/call"
+      allow_destructive: false
+      enabled: true
+  opa:
+    enabled: true
+    mode: "${GATEWAY_OPA_MODE:-embedded}"
+    policy_path: "policies/mcp_gateway.rego"
+    inline_rego: null
+    query: "data.mcp.gateway.decision"
+    remote_url: "${GATEWAY_OPA_URL:-http://127.0.0.1:8181}"
+    decision_path: "mcp/gateway/decision"
+    timeout_seconds: 2.0
+    fail_mode: "fallback_embedded"
+    data:
+      privileged_clients:
+        - "compliance-officer"
+        - "sre-admin"
+      denied_clients: []
+      denied_tools: []
+
+guardrails:
+  enabled: true
+  redact_inputs: true
+  redact_outputs: true
+  replacement_format: "[REDACTED:{category}]"
+  detectors:
+    aws_access_key: true
+    openai_api_key: true
+    anthropic_api_key: true
+    github_token: true
+    jwt_token: true
+    bearer_token: true
+    private_key: true
+    generic_secret: true
+    ssn: true
+    credit_card: true
+    email: true
+    phone: true
+  custom_patterns: []
+  presidio:
+    enabled: true
+    mode: "${GATEWAY_PRESIDIO_MODE:-embedded}"
+    language: "en"
+    spacy_model: "en_core_web_sm"
+    score_threshold: 0.6
+    operator: "replace"
+    entities:
+      - "PERSON"
+      - "LOCATION"
+      - "EMAIL_ADDRESS"
+      - "PHONE_NUMBER"
+      - "US_SSN"
+      - "CREDIT_CARD"
+      - "IP_ADDRESS"
+      - "IBAN_CODE"
+      - "CRYPTO"
+      - "US_PASSPORT"
+      - "US_DRIVER_LICENSE"
+      - "MEDICAL_LICENSE"
+      - "NRP"
+    allow_list:
+      - "MCP"
+      - "FastAPI"
+      - "Salesforce"
+      - "Orion"
+      - "Zocks"
+      - "FINRA"
+      - "SEC"
+      - "RMD"
+      - "IPS"
+      - "AUM"
+      - "TWR"
+      - "WROS"
+      - "IRA"
+      - "Roth"
+      - "Q4-2026"
+    remote_analyzer_url: "${GATEWAY_PRESIDIO_ANALYZER_URL:-http://127.0.0.1:5001}"
+    remote_anonymizer_url: "${GATEWAY_PRESIDIO_ANONYMIZER_URL:-http://127.0.0.1:5002}"
+    timeout_seconds: 3.0
+    fail_mode: "fallback_embedded"
+
+observability:
+  audit_buffer_size: 2000
+  span_buffer_size: 500
+  audit_jsonl_path: null
+  redact_audit_payloads: true
+  otel_service_name: "mcp-gateway-spine"
+  otel_otlp_endpoint: null
