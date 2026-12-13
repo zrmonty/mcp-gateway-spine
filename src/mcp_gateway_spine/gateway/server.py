@@ -66,10 +66,7 @@ def create_mcp_server(pipeline: GatewayPipeline) -> Server[Any]:
         )
 
     def get_tool_input_schema(name: str) -> dict[str, Any] | None:
-        found = pipeline.registry.find_tool(name)
-        if found is None:
-            return None
-        return dict(found[1].input_schema)
+        return pipeline.find_tool_schema(name)
 
     return Server(
         pipeline.config.server.name,

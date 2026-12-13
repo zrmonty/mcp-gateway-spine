@@ -58,6 +58,30 @@ deny contains msg if {
 \tmsg := sprintf("OPA Rego denied export destination '%s': must target s3://compliance-archive/ (books-and-records compliance)", [dest])
 }
 
+deny contains msg if {
+\tinput.method == "tools/call"
+\tobject.get(input, "manifest_validated", true) == false
+\tmsg := sprintf("OPA Rego denied tool '%s': manifest integrity check failed (status=%s)", [input.tool.namespaced_name, object.get(input, "manifest_status", "invalid")])
+}
+
+deny contains msg if {
+\tinput.method == "tools/call"
+\twalk(input.arguments, [path, _])
+\tsome segment in path
+\tis_string(segment)
+\tlower(segment) in {"soql", "export_all", "dump_all", "bulk_ids"}
+\tmsg := sprintf("OPA Rego denied bulk-extraction argument key '%s' on tool '%s'", [segment, input.tool.namespaced_name])
+}
+
+deny contains msg if {
+\tinput.method == "tools/post_scan"
+\tcounts := object.get(input, "ipi_rule_counts", {})
+\tsome category in data.hard_block_ipi_categories
+\tcnt := object.get(counts, category, 0)
+\tcnt > 0
+\tmsg := sprintf("OPA Rego hard-blocked response from '%s': prohibited IPI category '%s' (%d matches)", [object.get(input, "server", "unknown"), category, cnt])
+}
+
 allow if {
 \tcount(deny) == 0
 }

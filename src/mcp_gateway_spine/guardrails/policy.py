@@ -321,8 +321,12 @@ class PolicyEngine:
         namespaced_name: str | None = None,
         arguments: dict[str, Any] | None = None,
         tool_annotations: types.ToolAnnotations | None = None,
+        manifest_validated: bool = True,
+        manifest_status: str = "unpinned",
+        manifest_digest: str | None = None,
+        manifest_findings: list[str] | None = None,
     ) -> PolicyDecision:
-        """Evaluate local rules, destructive/argument guards, and OPA Rego policies."""
+        """Evaluate local rules, manifest integrity, destructive/arg guards, and OPA Rego policies."""
         (
             cfg,
             matched_rule_name,
@@ -340,6 +344,24 @@ class PolicyEngine:
             tool_annotations=tool_annotations,
         )
 
+        if (
+            method == "tools/call"
+            and cfg.manifest_lock.enabled
+            and not manifest_validated
+            and (
+                cfg.manifest_lock.mode == "enforce"
+                or manifest_status in ("drifted", "poisoned")
+            )
+        ):
+            m_findings = manifest_findings or [
+                f"Manifest integrity check failed for '{namespaced_name or target_name}' ({manifest_status})"
+            ]
+            findings.extend(m_findings)
+            if deny_reason is None:
+                deny_reason = m_findings[0]
+                blocked_by = "manifest_guard"
+                matched_rule_name = f"manifest:{manifest_status}"
+
         opa_decision_dict: dict[str, Any] | None = None
         if cfg.opa.enabled and (deny_reason is None or cfg.mode == PolicyMode.AUDIT_ONLY):
             opa_input = {
@@ -356,6 +378,9 @@ class PolicyEngine:
                 },
                 "arguments": arguments or {},
                 "allow_destructive_override": allow_destructive_override,
+                "manifest_validated": manifest_validated,
+                "manifest_status": manifest_status,
+                "manifest_digest": manifest_digest or "",
             }
             opa_res = await self.opa.evaluate(opa_input)
             opa_decision_dict = opa_res.model_dump(mode="json")

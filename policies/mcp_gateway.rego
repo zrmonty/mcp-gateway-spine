@@ -53,6 +53,42 @@ deny contains msg if {
 	)
 }
 
+# 6. Manifest Lock & Poisoning Guard (OWASP MCP03)
+deny contains msg if {
+	input.method == "tools/call"
+	object.get(input, "manifest_validated", true) == false
+	msg := sprintf(
+		"OPA Rego denied tool '%s': manifest integrity check failed (status=%s)",
+		[input.tool.namespaced_name, object.get(input, "manifest_status", "invalid")],
+	)
+}
+
+# 7. Anti-bulk extraction argument shape guard
+deny contains msg if {
+	input.method == "tools/call"
+	walk(input.arguments, [path, _])
+	some segment in path
+	is_string(segment)
+	lower(segment) in {"soql", "export_all", "dump_all", "bulk_ids"}
+	msg := sprintf(
+		"OPA Rego denied bulk-extraction argument key '%s' on tool '%s'",
+		[segment, input.tool.namespaced_name],
+	)
+}
+
+# 8. Post-Scan Indirect Prompt Injection Policy (OWASP MCP06)
+deny contains msg if {
+	input.method == "tools/post_scan"
+	counts := object.get(input, "ipi_rule_counts", {})
+	some category in data.hard_block_ipi_categories
+	cnt := object.get(counts, category, 0)
+	cnt > 0
+	msg := sprintf(
+		"OPA Rego hard-blocked response from '%s': prohibited IPI category '%s' (%d matches)",
+		[object.get(input, "server", "unknown"), category, cnt],
+	)
+}
+
 allow if {
 	count(deny) == 0
 }

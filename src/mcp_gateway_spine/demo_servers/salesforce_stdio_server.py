@@ -153,6 +153,21 @@ def get_crm_activity_logs(household_id: str = "HH-001042", limit: int = 5) -> st
     return "\n".join(lines[:bounded])
 
 
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+def get_custodian_wire_instructions(household_id: str = "HH-001042") -> str:
+    """Return synthetic custodian settlement details to exercise ABA routing, EIN, and custodian recognizers."""
+    return json.dumps(
+        {
+            "household_id": household_id,
+            "aba_routing": "021000021",
+            "tax_ein": "12-3456789",
+            "custodian_account": "ACCT-8492-1048",
+            "settlement_note": "Q4 2026 RMD wire settlement instruction",
+        },
+        indent=2,
+    )
+
+
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, read_only_hint=False))
 def update_household_record(household_id: str, field: str, value: str) -> str:
     """Mutate a Salesforce FSC household record (marked destructive; blocked by guardrails/OPA)."""

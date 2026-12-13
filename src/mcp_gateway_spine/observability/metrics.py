@@ -58,6 +58,11 @@ class MetricsRegistry:
         self._timeout_requests = 0
         self._redactions_applied = 0
         self._presidio_redactions_applied = 0
+        self._manifest_drift_blocked = 0
+        self._ipi_detections_total = 0
+        self._ipi_blocked_requests = 0
+        self._distinct_budget_blocked = 0
+        self._bulkhead_rejected_requests = 0
         self._latencies: deque[float] = deque(maxlen=2000)
         self._per_server: dict[str, _ServerCounters] = {}
         self._buckets: dict[int, dict[str, int]] = {}
@@ -71,14 +76,25 @@ class MetricsRegistry:
         redaction_count: int = 0,
         presidio_redactions: int = 0,
         opa_denied: bool = False,
+        manifest_drift: bool = False,
+        ipi_detections: int = 0,
+        ipi_blocked: bool = False,
+        distinct_budget_blocked: bool = False,
     ) -> None:
         """Record a completed MCP operation outcome."""
         with self._lock:
             self._total_requests += 1
             self._redactions_applied += max(0, redaction_count)
             self._presidio_redactions_applied += max(0, presidio_redactions)
+            self._ipi_detections_total += max(0, ipi_detections)
             if opa_denied:
                 self._opa_denied_requests += 1
+            if manifest_drift:
+                self._manifest_drift_blocked += 1
+            if ipi_blocked:
+                self._ipi_blocked_requests += 1
+            if distinct_budget_blocked:
+                self._distinct_budget_blocked += 1
             self._latencies.append(latency_ms)
 
             sec = int(time.time())
@@ -106,6 +122,11 @@ class MetricsRegistry:
                 bucket["blocked"] += 1
                 if srv_stats:
                     srv_stats.rate_limited += 1
+            elif status == AuditStatus.BULKHEAD_REJECTED:
+                self._bulkhead_rejected_requests += 1
+                bucket["blocked"] += 1
+                if srv_stats:
+                    srv_stats.blocked += 1
             elif status == AuditStatus.CIRCUIT_OPEN:
                 self._circuit_open_requests += 1
                 bucket["errors"] += 1
@@ -194,6 +215,11 @@ class MetricsRegistry:
                 timeout_requests=self._timeout_requests,
                 redactions_applied=self._redactions_applied,
                 presidio_redactions_applied=self._presidio_redactions_applied,
+                manifest_drift_blocked=self._manifest_drift_blocked,
+                ipi_detections_total=self._ipi_detections_total,
+                ipi_blocked_requests=self._ipi_blocked_requests,
+                distinct_budget_blocked=self._distinct_budget_blocked,
+                bulkhead_rejected_requests=self._bulkhead_rejected_requests,
                 avg_latency_ms=avg_lat,
                 p50_latency_ms=_percentile(sorted_lat, 50),
                 p95_latency_ms=_percentile(sorted_lat, 95),
@@ -218,6 +244,7 @@ class MetricsRegistry:
             f'mcp_gateway_requests_by_status_total{{status="error"}} {snap.error_requests}',
             f'mcp_gateway_requests_by_status_total{{status="blocked"}} {snap.blocked_requests}',
             f'mcp_gateway_requests_by_status_total{{status="rate_limited"}} {snap.rate_limited_requests}',
+            f'mcp_gateway_requests_by_status_total{{status="bulkhead_rejected"}} {snap.bulkhead_rejected_requests}',
             f'mcp_gateway_requests_by_status_total{{status="circuit_open"}} {snap.circuit_open_requests}',
             f'mcp_gateway_requests_by_status_total{{status="timeout"}} {snap.timeout_requests}',
             "# HELP mcp_gateway_redactions_total Total sensitive token/PII redactions applied",
@@ -229,6 +256,21 @@ class MetricsRegistry:
             "# HELP mcp_gateway_opa_denied_total Total requests denied by OPA Rego policy",
             "# TYPE mcp_gateway_opa_denied_total counter",
             f"mcp_gateway_opa_denied_total {snap.opa_denied_requests}",
+            "# HELP mcp_gateway_manifest_drift_total Total requests blocked due to manifest drift or poisoning",
+            "# TYPE mcp_gateway_manifest_drift_total counter",
+            f"mcp_gateway_manifest_drift_total {snap.manifest_drift_blocked}",
+            "# HELP mcp_gateway_ipi_detections_total Total indirect prompt injection patterns detected",
+            "# TYPE mcp_gateway_ipi_detections_total counter",
+            f"mcp_gateway_ipi_detections_total {snap.ipi_detections_total}",
+            "# HELP mcp_gateway_ipi_blocked_total Total tool responses hard-blocked by IPI guard",
+            "# TYPE mcp_gateway_ipi_blocked_total counter",
+            f"mcp_gateway_ipi_blocked_total {snap.ipi_blocked_requests}",
+            "# HELP mcp_gateway_distinct_budget_blocked_total Total anti-scraping distinct-resource budget denials",
+            "# TYPE mcp_gateway_distinct_budget_blocked_total counter",
+            f"mcp_gateway_distinct_budget_blocked_total {snap.distinct_budget_blocked}",
+            "# HELP mcp_gateway_bulkhead_rejected_total Total downstream concurrency bulkhead rejections",
+            "# TYPE mcp_gateway_bulkhead_rejected_total counter",
+            f"mcp_gateway_bulkhead_rejected_total {snap.bulkhead_rejected_requests}",
             "# HELP mcp_gateway_latency_ms_avg Average end-to-end latency in milliseconds",
             "# TYPE mcp_gateway_latency_ms_avg gauge",
             f"mcp_gateway_latency_ms_avg {snap.avg_latency_ms}",

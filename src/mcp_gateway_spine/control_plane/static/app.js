@@ -35,6 +35,8 @@
     resilience: null,
     opa: null,
     presidio: null,
+    manifest: null,
+    ipi: null,
     auditEvents: [],
     traces: [],
     ssePaused: false,
@@ -160,6 +162,18 @@
     $("hot-reload-status").textContent = topo.hot_reload_active ? "watching" : "manual";
     $("gateway-uptime").textContent = formatDuration(topo.uptime_seconds);
     $("topology-separator").textContent = `sep: ${topo.namespace_separator}`;
+    const mBadge = $("topology-manifest-badge");
+    if (mBadge) {
+      const shortSha = topo.stages.manifest_sha256 ? topo.stages.manifest_sha256.slice(0, 10) : "—";
+      mBadge.textContent = `manifest: ${topo.stages.manifest_lock_mode} · ${shortSha}`;
+      mBadge.className = `badge mono ${topo.stages.manifest_drift_total > 0 ? "warn" : "info"}`;
+    }
+    const cBadge = $("topology-chain-badge");
+    if (cBadge) {
+      const shortHead = topo.stages.audit_chain_head ? topo.stages.audit_chain_head.slice(0, 10) : "genesis";
+      cBadge.textContent = `chain: ${topo.stages.audit_chain_valid ? "ok" : "broken"} · ${shortHead}`;
+      cBadge.className = `badge mono ${topo.stages.audit_chain_valid ? "ok" : "err"}`;
+    }
 
     const enabled = topo.upstreams.filter((u) => u.enabled);
     const connected = enabled.filter((u) => u.status === "connected");
@@ -202,8 +216,8 @@
         id: "policy",
         x: 334,
         w: 148,
-        title: "Policy + OPA",
-        sub: `${topo.stages.opa_enabled ? `OPA:${topo.stages.opa_mode}` : topo.stages.policy_mode} · ${topo.stages.policy_blocked_total} blk`,
+        title: "Policy + OPA + Lock",
+        sub: `${topo.stages.opa_enabled ? `OPA:${topo.stages.opa_mode}` : topo.stages.policy_mode} · ${topo.stages.manifest_lock_mode} · ${topo.stages.policy_blocked_total} blk`,
         active: true,
         targetView: "policies",
       },
@@ -211,8 +225,8 @@
         id: "redactor",
         x: 506,
         w: 158,
-        title: "Redactor + Presidio",
-        sub: `${topo.stages.redactions_total} masked · ${topo.stages.presidio_redactions_total} NLP`,
+        title: "PII + Presidio + IPI",
+        sub: `${topo.stages.redactions_total} masked · ${topo.stages.ipi_detections_total} IPI`,
         active: topo.stages.guardrails_enabled,
         targetView: "policies",
       },
@@ -497,7 +511,8 @@
   }
 
   function populateServerFilters(upstreams) {
-    const names = upstreams.map((u) => u.name);
+    const names = [...upstreams.map((u) => u.name)];
+    if (!names.includes("composite")) names.push("composite");
     ["catalog-server-filter", "audit-server-filter"].forEach((id) => {
       const sel = $(id);
       const prev = sel.value;
@@ -553,10 +568,17 @@
     if (state.catalogKind === "tools") {
       listEl.innerHTML = filtered
         .map((t) => {
+          const mStatus = t.manifest_status || "unpinned";
+          const mClass = mStatus === "verified" ? "ok" : mStatus === "unpinned" ? "neutral" : "err";
+          const mBadge = t.manifest_digest
+            ? `<span class="badge ${mClass} mono" title="SHA-256: ${escapeHtml(t.manifest_digest)}">${escapeHtml(mStatus)} · ${escapeHtml(t.manifest_digest.slice(0, 8))}</span>`
+            : "";
           const badges = [
-            `<span class="badge neutral mono">${escapeHtml(t.server)}</span>`,
+            `<span class="badge ${t.is_composite ? "info" : "neutral"} mono">${escapeHtml(t.server)}</span>`,
+            t.is_composite ? `<span class="badge purple">composite</span>` : "",
             t.destructive ? `<span class="badge err">destructive</span>` : "",
             t.read_only ? `<span class="badge ok">read-only</span>` : "",
+            mBadge,
           ].filter(Boolean).join("");
           const selected = state.selectedTool === t.name ? "selected" : "";
           return `
@@ -673,6 +695,20 @@
 
     $("catalog-search").addEventListener("input", renderCatalogList);
     $("catalog-server-filter").addEventListener("change", renderCatalogList);
+    $("btn-catalog-pin-manifest").addEventListener("click", async () => {
+      try {
+        const snap = await apiJson("/api/manifest/pin", {
+          method: "POST",
+          body: JSON.stringify({ enforce: false, write_lockfile: false }),
+        });
+        state.manifest = snap;
+        toast(`Pinned ${snap.verified_count}/${snap.total_tools} active tool digests`);
+        await refreshCatalog();
+        await refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
 
     $("playground-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -741,18 +777,22 @@
   // Policies, Resilience & Guardrails
   async function refreshPoliciesAndGuardrails() {
     try {
-      const [pol, gr, res, opa, pr] = await Promise.all([
+      const [pol, gr, res, opa, pr, manifest, ipi] = await Promise.all([
         apiJson("/api/policies"),
         apiJson("/api/guardrails"),
         apiJson("/api/resilience"),
         apiJson("/api/opa"),
         apiJson("/api/presidio"),
+        apiJson("/api/manifest"),
+        apiJson("/api/guardrails/ipi"),
       ]);
       state.policies = pol;
       state.guardrails = gr;
       state.resilience = res;
       state.opa = opa;
       state.presidio = pr;
+      state.manifest = manifest;
+      state.ipi = ipi;
 
       $("pol-mode").value = pol.mode;
       $("pol-block-destructive").checked = Boolean(pol.block_destructive_tools);
@@ -765,14 +805,41 @@
       $("rl-server-burst").value = res.rate_limits.per_server.burst;
       $("cb-threshold").value = res.circuit_breaker.failure_threshold;
       $("cb-recovery").value = res.circuit_breaker.recovery_timeout_seconds;
+      $("rl-distinct-enabled").checked = Boolean(res.distinct_resource_budget?.enabled ?? true);
+      $("rl-distinct-limit").value = res.distinct_resource_budget?.max_distinct_per_window ?? 50;
+      $("bh-max-concurrent").value = res.bulkhead?.max_concurrent_per_server ?? 16;
 
       renderPolicyRules(pol.rules || []);
       renderGuardrailsMatrix(gr);
       renderOpaPanel(opa);
       renderPresidioPanel(pr);
+      renderManifestPanel(pol.manifest_lock || {}, manifest);
+      renderIpiPanel(ipi);
     } catch (err) {
       toast(`Failed loading policy config: ${err.message}`, "err");
     }
+  }
+
+  function renderManifestPanel(cfg, snap) {
+    const badge = $("manifest-status-badge");
+    const hasDrift = (snap.drifted_count || 0) + (snap.poisoned_count || 0) > 0;
+    badge.textContent = `${snap.mode} · ${snap.verified_count}/${snap.total_tools} verified`;
+    badge.className = `badge mono ${hasDrift ? "err" : snap.verified_count === snap.total_tools && snap.total_tools > 0 ? "ok" : "neutral"}`;
+    $("ml-enabled").checked = Boolean(cfg.enabled ?? snap.enabled);
+    $("ml-poison-check").checked = Boolean(cfg.check_description_poisoning ?? true);
+    $("ml-mode").value = cfg.mode || snap.mode || "warn";
+    $("ml-sha256").textContent = snap.manifest_sha256 ? `${snap.manifest_sha256.slice(0, 18)}...` : "—";
+    $("ml-counts").textContent = `verified=${snap.verified_count} · unpinned=${snap.unpinned_count} · drifted=${snap.drifted_count} · poisoned=${snap.poisoned_count}`;
+  }
+
+  function renderIpiPanel(ipi) {
+    const badge = $("ipi-status-badge");
+    badge.textContent = `${ipi.enabled ? ipi.action_on_detection : "disabled"} · ${(ipi.untrusted_servers || []).join(",")}`;
+    badge.className = `badge mono ${ipi.enabled ? "info" : "neutral"}`;
+    $("ipi-enabled").checked = Boolean(ipi.enabled);
+    $("ipi-frame").checked = Boolean(ipi.frame_untrusted_outputs);
+    $("ipi-action").value = ipi.action_on_detection || "sanitize_and_frame";
+    $("ipi-untrusted-servers").value = (ipi.untrusted_servers || []).join(", ");
   }
 
   function renderOpaPanel(opa) {
@@ -907,6 +974,11 @@
       state.resilience.rate_limits.per_server.burst = parseInt($("rl-server-burst").value, 10);
       state.resilience.circuit_breaker.failure_threshold = parseInt($("cb-threshold").value, 10);
       state.resilience.circuit_breaker.recovery_timeout_seconds = parseFloat($("cb-recovery").value);
+      if (!state.resilience.distinct_resource_budget) state.resilience.distinct_resource_budget = {};
+      state.resilience.distinct_resource_budget.enabled = $("rl-distinct-enabled").checked;
+      state.resilience.distinct_resource_budget.max_distinct_per_window = parseInt($("rl-distinct-limit").value || "50", 10);
+      if (!state.resilience.bulkhead) state.resilience.bulkhead = {};
+      state.resilience.bulkhead.max_concurrent_per_server = parseInt($("bh-max-concurrent").value || "16", 10);
 
       try {
         await Promise.all([
@@ -1139,6 +1211,103 @@
         toast(err.message, "err");
       }
     });
+
+    $("manifest-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.policies) return;
+      const nextCfg = {
+        ...(state.policies.manifest_lock || {}),
+        enabled: $("ml-enabled").checked,
+        check_description_poisoning: $("ml-poison-check").checked,
+        mode: $("ml-mode").value,
+      };
+      try {
+        const snap = await apiJson("/api/manifest/config", {
+          method: "PUT",
+          body: JSON.stringify(nextCfg),
+        });
+        state.policies.manifest_lock = nextCfg;
+        state.manifest = snap;
+        renderManifestPanel(nextCfg, snap);
+        toast("Manifest lock policy updated");
+        refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-pin-manifest").addEventListener("click", async () => {
+      try {
+        const snap = await apiJson("/api/manifest/pin", {
+          method: "POST",
+          body: JSON.stringify({ enforce: $("ml-mode").value === "enforce", write_lockfile: false }),
+        });
+        state.manifest = snap;
+        if (state.policies?.manifest_lock) state.policies.manifest_lock.mode = snap.mode;
+        renderManifestPanel(state.policies?.manifest_lock || {}, snap);
+        toast(`Pinned ${snap.verified_count}/${snap.total_tools} tool digests`);
+        refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("ipi-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const untrusted = $("ipi-untrusted-servers").value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const nextCfg = {
+        ...(state.ipi || {}),
+        enabled: $("ipi-enabled").checked,
+        frame_untrusted_outputs: $("ipi-frame").checked,
+        action_on_detection: $("ipi-action").value,
+        untrusted_servers: untrusted,
+      };
+      try {
+        state.ipi = await apiJson("/api/guardrails/ipi", {
+          method: "PUT",
+          body: JSON.stringify(nextCfg),
+        });
+        renderIpiPanel(state.ipi);
+        toast("Prompt Guard IPI policy saved");
+        refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("ipi-sandbox-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await apiJson("/api/guardrails/ipi/test", {
+          method: "POST",
+          body: JSON.stringify({
+            text: $("ipi-sandbox-input").value,
+            source: "zocks",
+            apply_framing: $("ipi-frame").checked,
+          }),
+        });
+        const out = $("ipi-sandbox-output");
+        out.classList.remove("hidden");
+        const sum = res.summary;
+        const catChips = Object.entries(sum.rule_counts || {})
+          .map(([cat, cnt]) => `<span class="badge warn mono">${escapeHtml(cat)} ×${cnt}</span>`)
+          .join("");
+        out.innerHTML = `
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <span class="badge ${sum.action === "block" ? "err" : sum.detections_total > 0 ? "warn" : "ok"}">${escapeHtml(sum.action)}</span>
+            <span class="badge info mono tabular">${sum.detections_total} IPI hits</span>
+            ${sum.nonce ? `<span class="badge purple mono">nonce: ${escapeHtml(sum.nonce.slice(0, 12))}...</span>` : ""}
+            ${catChips}
+          </div>
+          <pre class="code-block">${escapeHtml(res.sanitized)}</pre>
+        `;
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
   }
 
   // Audit SSE & Traces
@@ -1212,6 +1381,11 @@
         <div class="kv-key">Target</div><div class="mono">${escapeHtml(ev.target_name || "—")}</div>
         <div class="kv-key">Latency</div><div class="mono tabular">${ev.latency_ms.toFixed(3)} ms</div>
         <div class="kv-key">OTel Trace ID</div><div class="mono">${escapeHtml(ev.trace_id || "—")}</div>
+        <div class="kv-key">Chain Receipt</div><div class="mono">#${ev.chain_seq || 0} · ${escapeHtml(ev.receipt_hash ? ev.receipt_hash.slice(0, 16) + "..." : "—")}</div>
+        <div class="kv-key">Prev Hash</div><div class="mono">${escapeHtml(ev.prev_hash ? ev.prev_hash.slice(0, 16) + "..." : "—")}</div>
+        <div class="kv-key">Manifest Lock</div><div class="mono">${escapeHtml(ev.manifest_status || "n/a")}${ev.manifest_digest ? ` · ${escapeHtml(ev.manifest_digest.slice(0, 12))}...` : ""}</div>
+        <div class="kv-key">Resource Hash</div><div class="mono">${escapeHtml(ev.resource_ref_hash || "—")}</div>
+        <div class="kv-key">Prompt Guard</div><div class="mono">${ev.ipi_detections || 0} detections · framed=${Boolean(ev.ipi_framed)}</div>
         <div class="kv-key">Policy Decision</div><div class="mono">${escapeHtml(ev.policy_decision?.reason || "allowed")}</div>
         ${opaHtml}
       </div>
@@ -1330,6 +1504,19 @@
     });
 
     $("btn-refresh-traces").addEventListener("click", refreshTraces);
+    $("btn-verify-audit-chain").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/audit/verify");
+        const badge = $("audit-chain-badge");
+        badge.className = `badge mono ${res.valid ? "ok" : "err"}`;
+        badge.textContent = res.valid
+          ? `chain: valid (${res.verified_count} · ${res.head_hash.slice(0, 10)}...)`
+          : `chain: broken at #${res.first_broken_seq}`;
+        toast(res.valid ? `Verified ${res.verified_count} hash-chained receipts` : (res.error || "Chain verification failed"), res.valid ? "ok" : "err");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
     $("drawer-close-btn").addEventListener("click", () => $("audit-drawer").classList.add("hidden"));
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") $("audit-drawer").classList.add("hidden");
@@ -1370,6 +1557,103 @@
       try {
         const res = await apiJson("/api/config/save", { method: "POST" });
         toast(`Saved live config to ${res.path}`);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("manifest-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.policies) return;
+      const nextCfg = {
+        ...(state.policies.manifest_lock || {}),
+        enabled: $("ml-enabled").checked,
+        check_description_poisoning: $("ml-poison-check").checked,
+        mode: $("ml-mode").value,
+      };
+      try {
+        const snap = await apiJson("/api/manifest/config", {
+          method: "PUT",
+          body: JSON.stringify(nextCfg),
+        });
+        state.policies.manifest_lock = nextCfg;
+        state.manifest = snap;
+        renderManifestPanel(nextCfg, snap);
+        toast("Manifest lock policy updated");
+        refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-pin-manifest").addEventListener("click", async () => {
+      try {
+        const snap = await apiJson("/api/manifest/pin", {
+          method: "POST",
+          body: JSON.stringify({ enforce: $("ml-mode").value === "enforce", write_lockfile: false }),
+        });
+        state.manifest = snap;
+        if (state.policies?.manifest_lock) state.policies.manifest_lock.mode = snap.mode;
+        renderManifestPanel(state.policies?.manifest_lock || {}, snap);
+        toast(`Pinned ${snap.verified_count}/${snap.total_tools} tool digests`);
+        refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("ipi-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const untrusted = $("ipi-untrusted-servers").value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const nextCfg = {
+        ...(state.ipi || {}),
+        enabled: $("ipi-enabled").checked,
+        frame_untrusted_outputs: $("ipi-frame").checked,
+        action_on_detection: $("ipi-action").value,
+        untrusted_servers: untrusted,
+      };
+      try {
+        state.ipi = await apiJson("/api/guardrails/ipi", {
+          method: "PUT",
+          body: JSON.stringify(nextCfg),
+        });
+        renderIpiPanel(state.ipi);
+        toast("Prompt Guard IPI policy saved");
+        refreshTopology();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("ipi-sandbox-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await apiJson("/api/guardrails/ipi/test", {
+          method: "POST",
+          body: JSON.stringify({
+            text: $("ipi-sandbox-input").value,
+            source: "zocks",
+            apply_framing: $("ipi-frame").checked,
+          }),
+        });
+        const out = $("ipi-sandbox-output");
+        out.classList.remove("hidden");
+        const sum = res.summary;
+        const catChips = Object.entries(sum.rule_counts || {})
+          .map(([cat, cnt]) => `<span class="badge warn mono">${escapeHtml(cat)} ×${cnt}</span>`)
+          .join("");
+        out.innerHTML = `
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <span class="badge ${sum.action === "block" ? "err" : sum.detections_total > 0 ? "warn" : "ok"}">${escapeHtml(sum.action)}</span>
+            <span class="badge info mono tabular">${sum.detections_total} IPI hits</span>
+            ${sum.nonce ? `<span class="badge purple mono">nonce: ${escapeHtml(sum.nonce.slice(0, 12))}...</span>` : ""}
+            ${catChips}
+          </div>
+          <pre class="code-block">${escapeHtml(res.sanitized)}</pre>
+        `;
       } catch (err) {
         toast(err.message, "err");
       }

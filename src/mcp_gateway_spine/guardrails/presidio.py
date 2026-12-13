@@ -15,6 +15,11 @@ from presidio_anonymizer.entities import OperatorConfig
 
 from ..config import PresidioConfig
 from ..models import RedactionFinding
+from .financial_recognizers import (
+    CUSTOM_FINANCIAL_ENTITIES,
+    normalize_for_pii_scan,
+    register_financial_recognizers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +38,9 @@ ALL_PRESIDIO_ENTITIES: list[str] = [
     "US_DRIVER_LICENSE",
     "MEDICAL_LICENSE",
     "NRP",
+    "US_ABA_ROUTING",
+    "US_EIN_TIN",
+    "CUSTODIAN_ACCOUNT",
     "DATE_TIME",
     "URL",
 ]
@@ -57,6 +65,7 @@ def _get_embedded_engines(spacy_model: str) -> tuple[AnalyzerEngine, AnonymizerE
         )
         nlp_engine = provider.create_engine()
         analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+        register_financial_recognizers(analyzer)
         anonymizer = AnonymizerEngine()
         pair = (analyzer, anonymizer)
         _EMBEDDED_CACHE[spacy_model] = pair
@@ -169,11 +178,12 @@ class PresidioEngine:
         if not cfg.enabled or not text or not text.strip():
             return text, []
 
+        scan_text = normalize_for_pii_scan(text)
         analyzer, anonymizer = _get_embedded_engines(cfg.spacy_model)
-        protected = _protected_spans(text, replacement_format)
+        protected = _protected_spans(scan_text, replacement_format)
 
         raw_results = analyzer.analyze(
-            text=text,
+            text=scan_text,
             language=cfg.language,
             entities=cfg.entities or None,
             score_threshold=cfg.score_threshold,
@@ -185,17 +195,17 @@ class PresidioEngine:
             if not _overlaps_protected(r.start, r.end, protected)
         ]
         if not filtered:
-            return text, []
+            return scan_text, []
 
         entity_set = {r.entity_type for r in filtered}
         operators = _build_operators(cfg.operator, entity_set, replacement_format)
         anon_res = anonymizer.anonymize(
-            text=text,
+            text=scan_text,
             analyzer_results=filtered,
             operators=operators,
         )
         findings = self._summarize_findings(
-            text=text,
+            text=scan_text,
             items=[
                 (r.entity_type, r.start, r.end, r.score)
                 for r in filtered
@@ -230,7 +240,8 @@ class PresidioEngine:
                 replacement_format=replacement_format,
             )
 
-        protected = _protected_spans(text, replacement_format)
+        scan_text = normalize_for_pii_scan(text)
+        protected = _protected_spans(scan_text, replacement_format)
         analyze_url = f"{cfg.remote_analyzer_url.rstrip('/')}/analyze"
         anonymize_url = f"{cfg.remote_anonymizer_url.rstrip('/')}/anonymize"
 
@@ -239,7 +250,7 @@ class PresidioEngine:
                 an_resp = await client.post(
                     analyze_url,
                     json={
-                        "text": text,
+                        "text": scan_text,
                         "language": cfg.language,
                         "entities": cfg.entities,
                         "score_threshold": cfg.score_threshold,
@@ -257,7 +268,7 @@ class PresidioEngine:
                 if not filtered:
                     with self._lock:
                         self._last_error = None
-                    return text, []
+                    return scan_text, []
 
                 entity_set = {str(r["entity_type"]) for r in filtered}
                 anonymizers = _build_remote_anonymizers(
@@ -266,7 +277,7 @@ class PresidioEngine:
                 anon_resp = await client.post(
                     anonymize_url,
                     json={
-                        "text": text,
+                        "text": scan_text,
                         "analyzer_results": filtered,
                         "anonymizers": anonymizers,
                     },
@@ -275,7 +286,7 @@ class PresidioEngine:
                 anon_payload = anon_resp.json()
 
             findings = self._summarize_findings(
-                text=text,
+                text=scan_text,
                 items=[
                     (
                         str(r["entity_type"]),
@@ -360,6 +371,7 @@ class PresidioEngine:
             "remote_analyzer_url": cfg.remote_analyzer_url,
             "remote_anonymizer_url": cfg.remote_anonymizer_url,
             "fail_mode": cfg.fail_mode,
+            "custom_recognizers": list(CUSTOM_FINANCIAL_ENTITIES),
             "redactions_total": redactions_total,
             "last_error": last_error,
         }

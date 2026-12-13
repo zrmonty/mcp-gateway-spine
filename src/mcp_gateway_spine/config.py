@@ -155,11 +155,35 @@ class CircuitBreakerConfig(BaseModel):
     trip_on_tool_error: bool = True
 
 
+class DistinctResourceBudgetConfig(BaseModel):
+    """Sliding-window distinct-resource anti-scraping budget configuration."""
+
+    enabled: bool = True
+    max_distinct_per_window: int = Field(default=50, ge=1, le=10000)
+    window_seconds: float = Field(default=3600.0, gt=0.0, le=86400.0)
+    resource_keys: list[str] = Field(default_factory=lambda: ["household_id", "account_id"])
+    target_servers: list[str] = Field(
+        default_factory=lambda: ["salesforce", "orion", "zocks", "composite"]
+    )
+
+
+class BulkheadConfig(BaseModel):
+    """Per-server concurrency bulkhead semaphore settings."""
+
+    enabled: bool = True
+    max_concurrent_per_server: int = Field(default=16, ge=1, le=1000)
+    acquire_timeout_seconds: float = Field(default=5.0, gt=0.0, le=120.0)
+
+
 class ResilienceConfig(BaseModel):
     """Traffic shaping and resilience settings."""
 
     rate_limits: RateLimitConfig = Field(default_factory=RateLimitConfig)
     circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
+    distinct_resource_budget: DistinctResourceBudgetConfig = Field(
+        default_factory=DistinctResourceBudgetConfig
+    )
+    bulkhead: BulkheadConfig = Field(default_factory=BulkheadConfig)
 
 
 class PolicyRuleConfig(BaseModel):
@@ -197,6 +221,7 @@ class OPAConfig(BaseModel):
             "privileged_clients": ["compliance-officer", "sre-admin"],
             "denied_clients": [],
             "denied_tools": [],
+            "hard_block_ipi_categories": [],
         }
     )
     query: str = "data.mcp.gateway.decision"
@@ -204,6 +229,17 @@ class OPAConfig(BaseModel):
     decision_path: str = "mcp/gateway/decision"
     timeout_seconds: float = Field(default=2.0, gt=0.1, le=30.0)
     fail_mode: Literal["fallback_embedded", "closed", "open"] = "fallback_embedded"
+
+
+class ManifestLockConfig(BaseModel):
+    """SHA-256 tool manifest lock & poisoning verification settings."""
+
+    enabled: bool = True
+    mode: Literal["warn", "enforce"] = "warn"
+    lockfile_path: str | None = None
+    pinned_digests: dict[str, str] = Field(default_factory=dict)
+    check_description_poisoning: bool = True
+    max_description_chars: int = Field(default=2000, ge=100, le=20000)
 
 
 class PolicyConfig(BaseModel):
@@ -237,6 +273,7 @@ class PolicyConfig(BaseModel):
     argument_rules: list[ArgumentRuleConfig] = Field(default_factory=list)
     rules: list[PolicyRuleConfig] = Field(default_factory=list)
     opa: OPAConfig = Field(default_factory=OPAConfig)
+    manifest_lock: ManifestLockConfig = Field(default_factory=ManifestLockConfig)
 
 
 class DetectorToggleConfig(BaseModel):
@@ -289,6 +326,9 @@ class PresidioConfig(BaseModel):
             "US_DRIVER_LICENSE",
             "MEDICAL_LICENSE",
             "NRP",
+            "US_ABA_ROUTING",
+            "US_EIN_TIN",
+            "CUSTODIAN_ACCOUNT",
         ]
     )
     allow_list: list[str] = Field(
@@ -316,6 +356,16 @@ class PresidioConfig(BaseModel):
     fail_mode: Literal["fallback_embedded", "closed", "open"] = "fallback_embedded"
 
 
+class PromptGuardConfig(BaseModel):
+    """Deterministic indirect prompt injection sanitizer and nonce framing config."""
+
+    enabled: bool = True
+    untrusted_servers: list[str] = Field(default_factory=lambda: ["zocks", "composite"])
+    frame_untrusted_outputs: bool = True
+    action_on_detection: Literal["sanitize_and_frame", "block", "audit_only"] = "sanitize_and_frame"
+    hard_block_categories: list[str] = Field(default_factory=list)
+
+
 class GuardrailsConfig(BaseModel):
     """Payload inspection and redaction settings."""
 
@@ -326,6 +376,7 @@ class GuardrailsConfig(BaseModel):
     detectors: DetectorToggleConfig = Field(default_factory=DetectorToggleConfig)
     custom_patterns: list[CustomRedactionPattern] = Field(default_factory=list)
     presidio: PresidioConfig = Field(default_factory=PresidioConfig)
+    prompt_guard: PromptGuardConfig = Field(default_factory=PromptGuardConfig)
 
 
 class ObservabilityConfig(BaseModel):
@@ -339,6 +390,14 @@ class ObservabilityConfig(BaseModel):
     otel_otlp_endpoint: str | None = None
 
 
+class CompositeToolsConfig(BaseModel):
+    """Gateway-level parallel composite tool orchestration settings."""
+
+    enabled: bool = True
+    namespace: str = "composite"
+    staleness_threshold_days: int = Field(default=7, ge=1, le=365)
+
+
 class GatewayConfig(BaseModel):
     """Root configuration model for the MCP Gateway Spine."""
 
@@ -348,6 +407,7 @@ class GatewayConfig(BaseModel):
     policies: PolicyConfig = Field(default_factory=PolicyConfig)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+    composite_tools: CompositeToolsConfig = Field(default_factory=CompositeToolsConfig)
 
     @model_validator(mode="after")
     def _validate_unique_upstreams(self) -> GatewayConfig:

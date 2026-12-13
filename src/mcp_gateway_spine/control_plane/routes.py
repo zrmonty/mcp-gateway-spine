@@ -15,9 +15,11 @@ from pydantic import BaseModel, Field
 
 from ..config import (
     GuardrailsConfig,
+    ManifestLockConfig,
     OPAConfig,
     PolicyConfig,
     PresidioConfig,
+    PromptGuardConfig,
     ResilienceConfig,
     UpstreamServerConfig,
     load_config,
@@ -28,10 +30,13 @@ from ..gateway.pipeline import GatewayPipeline
 from ..guardrails.opa import OPAEvaluationResult
 from ..guardrails.presidio import ALL_PRESIDIO_ENTITIES
 from ..models import (
+    AuditChainVerification,
     AuditEvent,
     AuditStatus,
     CircuitBreakerSnapshot,
     GatewayMetricsSnapshot,
+    IPIScanSummary,
+    ManifestSnapshot,
     PolicyDecision,
     RedactionFinding,
     SpanSnapshot,
@@ -104,6 +109,28 @@ class OPAEvaluateRequest(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict)
     rego_source: str | None = None
     data: dict[str, Any] | None = None
+
+
+class ManifestPinRequest(BaseModel):
+    """Request to compute and pin SHA-256 digests for all active tools."""
+
+    enforce: bool = False
+    write_lockfile: bool = False
+
+
+class IPITestRequest(BaseModel):
+    """Test payload against deterministic Indirect Prompt Injection guardrails."""
+
+    text: str
+    source: str = "zocks"
+    apply_framing: bool = True
+
+
+class IPITestResponse(BaseModel):
+    """Sanitized IPI output and detection metadata."""
+
+    sanitized: str
+    summary: IPIScanSummary
 
 
 def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
@@ -184,10 +211,23 @@ def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
     @router.get("/catalog")
     async def get_catalog() -> dict[str, Any]:
         return {
-            "tools": [t.model_dump(mode="json") for t in pipeline.registry.tool_summaries()],
+            "tools": [t.model_dump(mode="json") for t in pipeline.tool_summaries()],
             "resources": [r.model_dump(mode="json") for r in pipeline.registry.resource_summaries()],
             "prompts": [p.model_dump(mode="json") for p in pipeline.registry.prompt_summaries()],
         }
+
+    @router.get("/manifest", response_model=ManifestSnapshot)
+    async def get_manifest() -> ManifestSnapshot:
+        return pipeline.manifest_snapshot()
+
+    @router.post("/manifest/pin", response_model=ManifestSnapshot)
+    async def pin_manifest(req: ManifestPinRequest | None = None) -> ManifestSnapshot:
+        payload = req or ManifestPinRequest()
+        return pipeline.pin_manifest(enforce=payload.enforce, write_lockfile=payload.write_lockfile)
+
+    @router.put("/manifest/config", response_model=ManifestSnapshot)
+    async def update_manifest_config(cfg: ManifestLockConfig) -> ManifestSnapshot:
+        return pipeline.update_manifest_config(cfg)
 
     @router.post("/playground/invoke", response_model=PlaygroundInvokeResponse)
     async def invoke_playground(req: PlaygroundInvokeRequest) -> PlaygroundInvokeResponse:
@@ -216,6 +256,7 @@ def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
     async def update_policies(cfg: PolicyConfig) -> PolicyConfig:
         try:
             pipeline.policy_engine.update_config(cfg)
+            pipeline.manifest_guard.update_config(cfg.manifest_lock)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return pipeline.policy_engine.config
@@ -224,18 +265,43 @@ def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
     async def simulate_policy(req: PolicySimulateRequest) -> PolicyDecision:
         annotations: types.ToolAnnotations | None = None
         namespaced = f"{req.server}{pipeline.registry.separator}{req.tool_name}"
-        found = pipeline.registry.find_tool(namespaced) or pipeline.registry.find_tool(req.tool_name)
-        if found is not None:
-            _, raw_tool = found
-            annotations = raw_tool.annotations
-            namespaced = f"{found[0].namespace}{pipeline.registry.separator}{raw_tool.name}"
-            orig_name = raw_tool.name
+        gw_tool: types.Tool | None = None
+        comp = pipeline.composite_tools.find_tool(namespaced) or pipeline.composite_tools.find_tool(
+            req.tool_name
+        )
+        if comp is not None:
+            _, gw_tool, spec = comp
+            annotations = gw_tool.annotations
+            namespaced = gw_tool.name
+            orig_name = spec.name
         else:
-            orig_name = req.tool_name
+            found = pipeline.registry.find_tool(namespaced) or pipeline.registry.find_tool(
+                req.tool_name
+            )
+            if found is not None:
+                conn, raw_tool = found
+                annotations = raw_tool.annotations
+                namespaced = f"{conn.namespace}{pipeline.registry.separator}{raw_tool.name}"
+                orig_name = raw_tool.name
+                gw_tool = next(
+                    (
+                        fed
+                        for _, raw_c, fed in pipeline.registry.federated_tools()
+                        if raw_c.name == raw_tool.name and fed.name == namespaced
+                    ),
+                    raw_tool.model_copy(update={"name": namespaced}),
+                )
+            else:
+                orig_name = req.tool_name
 
         if req.destructive_hint is not None:
             annotations = types.ToolAnnotations(destructive_hint=req.destructive_hint)
 
+        verif = (
+            pipeline.manifest_guard.verify_tool(gw_tool, server=req.server)
+            if gw_tool is not None
+            else None
+        )
         return await pipeline.policy_engine.evaluate_async(
             method=req.method,
             client_id=req.client_id,
@@ -244,6 +310,10 @@ def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
             namespaced_name=namespaced,
             arguments=req.arguments,
             tool_annotations=annotations,
+            manifest_validated=verif.validated if verif else True,
+            manifest_status=verif.status if verif else "unpinned",
+            manifest_digest=verif.digest if verif else None,
+            manifest_findings=verif.findings if verif else None,
         )
 
     @router.get("/opa")
@@ -289,7 +359,25 @@ def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
     @router.put("/guardrails", response_model=GuardrailsConfig)
     async def update_guardrails(cfg: GuardrailsConfig) -> GuardrailsConfig:
         pipeline.redactor.update_config(cfg)
+        pipeline.prompt_guard.update_config(cfg.prompt_guard)
         return pipeline.redactor.config
+
+    @router.get("/guardrails/ipi", response_model=PromptGuardConfig)
+    async def get_ipi_config() -> PromptGuardConfig:
+        return pipeline.prompt_guard.config
+
+    @router.put("/guardrails/ipi", response_model=PromptGuardConfig)
+    async def update_ipi_config(cfg: PromptGuardConfig) -> PromptGuardConfig:
+        return pipeline.update_prompt_guard_config(cfg)
+
+    @router.post("/guardrails/ipi/test", response_model=IPITestResponse)
+    async def test_ipi_guard(req: IPITestRequest) -> IPITestResponse:
+        sanitized, summary = pipeline.prompt_guard.scan_text(
+            req.text,
+            source=req.source,
+            apply_framing=req.apply_framing,
+        )
+        return IPITestResponse(sanitized=sanitized, summary=summary)
 
     @router.post("/guardrails/test", response_model=GuardrailsTestResponse)
     async def test_guardrails(req: GuardrailsTestRequest) -> GuardrailsTestResponse:
@@ -333,16 +421,34 @@ def build_control_plane_router(pipeline: GatewayPipeline) -> APIRouter:
         return ResilienceConfig(
             rate_limits=pipeline.rate_limiter.config,
             circuit_breaker=pipeline.circuit_breakers.config,
+            distinct_resource_budget=pipeline.distinct_budget.config,
+            bulkhead=pipeline.bulkheads.config,
         )
 
     @router.put("/resilience", response_model=ResilienceConfig)
     async def update_resilience(cfg: ResilienceConfig) -> ResilienceConfig:
         pipeline.rate_limiter.update_config(cfg.rate_limits)
         pipeline.circuit_breakers.update_config(cfg.circuit_breaker)
+        pipeline.distinct_budget.update_config(cfg.distinct_resource_budget)
+        pipeline.bulkheads.update_config(cfg.bulkhead)
         return ResilienceConfig(
             rate_limits=pipeline.rate_limiter.config,
             circuit_breaker=pipeline.circuit_breakers.config,
+            distinct_resource_budget=pipeline.distinct_budget.config,
+            bulkhead=pipeline.bulkheads.config,
         )
+
+    @router.get("/resilience/status")
+    async def get_resilience_status() -> dict[str, Any]:
+        return {
+            "distinct_resource_budget": pipeline.distinct_budget.config.model_dump(mode="json"),
+            "bulkhead": pipeline.bulkheads.config.model_dump(mode="json"),
+            "bulkhead_servers": [s.model_dump(mode="json") for s in pipeline.bulkheads.snapshots()],
+        }
+
+    @router.get("/audit/verify", response_model=AuditChainVerification)
+    async def verify_audit_chain_endpoint() -> AuditChainVerification:
+        return pipeline.audit.verify_chain()
 
     @router.get("/audit", response_model=list[AuditEvent])
     async def query_audit(

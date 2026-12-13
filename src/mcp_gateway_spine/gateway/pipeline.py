@@ -4,29 +4,49 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import mcp.types as types
 from mcp.shared.exceptions import MCPError
 
 from ..config import GatewayConfig
+from ..guardrails.manifest import ToolManifestGuard
 from ..guardrails.policy import PolicyEngine
+from ..guardrails.prompt_guard import PromptGuardEngine
 from ..guardrails.redactor import RedactionEngine
 from ..hot_reload import ConfigReloader
 from ..models import (
     AuditEvent,
     AuditStatus,
+    ManifestSnapshot,
     PolicyDecision,
     RedactionFinding,
+    ServerStatus,
     SpineStageSummary,
+    ToolSummary,
     TopologySnapshot,
 )
 from ..observability.audit import AuditLogger
 from ..observability.metrics import MetricsRegistry
 from ..observability.telemetry import TelemetryManager
 from ..resilience.circuit_breaker import CircuitBreakerRegistry
+from ..resilience.quotas import (
+    BulkheadFullError,
+    DistinctResourceBudget,
+    DownstreamBulkheadRegistry,
+    extract_resource_id,
+    hash_resource_ref,
+)
 from ..resilience.rate_limiter import HierarchicalRateLimiter
 from ..upstream.registry import UpstreamRegistry
+from .composite import (
+    CompositeToolRegistry,
+    SourceProvenance,
+    compute_data_age_days,
+    extract_as_of_date,
+    parse_call_result_payload,
+)
 from .context import RequestContext, get_request_context
 
 
@@ -78,6 +98,11 @@ class GatewayPipeline:
         telemetry: TelemetryManager,
         metrics: MetricsRegistry,
         audit: AuditLogger,
+        manifest_guard: ToolManifestGuard | None = None,
+        prompt_guard: PromptGuardEngine | None = None,
+        distinct_budget: DistinctResourceBudget | None = None,
+        bulkheads: DownstreamBulkheadRegistry | None = None,
+        composite_tools: CompositeToolRegistry | None = None,
         config_path: str | None = None,
     ) -> None:
         self.config = config
@@ -89,6 +114,15 @@ class GatewayPipeline:
         self.telemetry = telemetry
         self.metrics = metrics
         self.audit = audit
+        self.manifest_guard = manifest_guard or ToolManifestGuard(config.policies.manifest_lock)
+        self.prompt_guard = prompt_guard or PromptGuardEngine(config.guardrails.prompt_guard)
+        self.distinct_budget = distinct_budget or DistinctResourceBudget(
+            config.resilience.distinct_resource_budget
+        )
+        self.bulkheads = bulkheads or DownstreamBulkheadRegistry(config.resilience.bulkhead)
+        self.composite_tools = composite_tools or CompositeToolRegistry(
+            config.composite_tools, separator=config.server.namespace_separator
+        )
         self.config_path = config_path
         self.reloader: ConfigReloader | None = None
         self._started_at = time.monotonic()
@@ -99,13 +133,20 @@ class GatewayPipeline:
     ) -> GatewayPipeline:
         """Construct a wired GatewayPipeline from a validated GatewayConfig."""
         rate_limiter = HierarchicalRateLimiter(config.resilience.rate_limits)
+        distinct_budget = DistinctResourceBudget(config.resilience.distinct_resource_budget)
+        bulkheads = DownstreamBulkheadRegistry(config.resilience.bulkhead)
         circuit_breakers = CircuitBreakerRegistry(config.resilience.circuit_breaker)
         registry = UpstreamRegistry(
             circuit_breakers=circuit_breakers,
             namespace_separator=config.server.namespace_separator,
         )
         policy_engine = PolicyEngine(config.policies)
+        manifest_guard = ToolManifestGuard(config.policies.manifest_lock)
         redactor = RedactionEngine(config.guardrails)
+        prompt_guard = PromptGuardEngine(config.guardrails.prompt_guard)
+        composite_tools = CompositeToolRegistry(
+            config.composite_tools, separator=config.server.namespace_separator
+        )
         telemetry = TelemetryManager(
             service_name=config.observability.otel_service_name,
             span_buffer_size=config.observability.span_buffer_size,
@@ -126,6 +167,11 @@ class GatewayPipeline:
             telemetry=telemetry,
             metrics=metrics,
             audit=audit,
+            manifest_guard=manifest_guard,
+            prompt_guard=prompt_guard,
+            distinct_budget=distinct_budget,
+            bulkheads=bulkheads,
+            composite_tools=composite_tools,
             config_path=config_path,
         )
 
@@ -134,13 +180,26 @@ class GatewayPipeline:
         self.config = new_config
         self.registry.set_separator(new_config.server.namespace_separator)
         self.rate_limiter.update_config(new_config.resilience.rate_limits)
+        self.distinct_budget.update_config(new_config.resilience.distinct_resource_budget)
+        self.bulkheads.update_config(new_config.resilience.bulkhead)
         self.circuit_breakers.update_config(new_config.resilience.circuit_breaker)
         self.policy_engine.update_config(new_config.policies)
+        self.manifest_guard.update_config(new_config.policies.manifest_lock)
         self.redactor.update_config(new_config.guardrails)
+        self.prompt_guard.update_config(new_config.guardrails.prompt_guard)
+        self.composite_tools.update_config(
+            new_config.composite_tools, separator=new_config.server.namespace_separator
+        )
         await self.registry.reconcile(new_config.upstreams)
 
     def current_config(self) -> GatewayConfig:
         """Build a live GatewayConfig reflecting runtime mutations from the Control Plane."""
+        pol_cfg = self.policy_engine.config.model_copy(
+            update={"manifest_lock": self.manifest_guard.config}
+        )
+        gr_cfg = self.redactor.config.model_copy(
+            update={"prompt_guard": self.prompt_guard.config}
+        )
         return self.config.model_copy(
             update={
                 "upstreams": self.registry.list_configs(),
@@ -148,12 +207,89 @@ class GatewayPipeline:
                     update={
                         "rate_limits": self.rate_limiter.config,
                         "circuit_breaker": self.circuit_breakers.config,
+                        "distinct_resource_budget": self.distinct_budget.config,
+                        "bulkhead": self.bulkheads.config,
                     }
                 ),
-                "policies": self.policy_engine.config,
-                "guardrails": self.redactor.config,
+                "policies": pol_cfg,
+                "guardrails": gr_cfg,
+                "composite_tools": self.composite_tools.config,
             }
         )
+
+    def all_tools_with_servers(self) -> list[tuple[str, types.Tool]]:
+        """Return all active federated upstream and composite (server, Tool) descriptors."""
+        tools: list[tuple[str, types.Tool]] = [
+            (conn.name, gw_tool) for conn, _, gw_tool in self.registry.federated_tools()
+        ]
+        tools.extend(self.composite_tools.tools())
+        return tools
+
+    def find_tool_schema(self, namespaced_name: str) -> dict[str, Any] | None:
+        """Resolve JSON input schema for either upstream federated or composite tools."""
+        comp = self.composite_tools.find_tool(namespaced_name)
+        if comp is not None:
+            return dict(comp[1].input_schema)
+        found = self.registry.find_tool(namespaced_name)
+        if found is None:
+            return None
+        return dict(found[1].input_schema)
+
+    def manifest_snapshot(self) -> ManifestSnapshot:
+        """Return live SHA-256 manifest verification status across all active tools."""
+        return self.manifest_guard.snapshot(self.all_tools_with_servers())
+
+    def pin_manifest(self, *, enforce: bool = False, write_lockfile: bool = False) -> ManifestSnapshot:
+        """Pin current active tools in the manifest guard and keep PolicyEngine synced."""
+        snap = self.manifest_guard.pin_tools(
+            self.all_tools_with_servers(),
+            enforce=enforce,
+            write_lockfile=write_lockfile,
+        )
+        pol_cfg = self.policy_engine.config.model_copy(
+            update={"manifest_lock": self.manifest_guard.config}
+        )
+        self.policy_engine.update_config(pol_cfg)
+        return snap
+
+    def update_manifest_config(self, cfg: Any) -> ManifestSnapshot:
+        """Update manifest lock configuration consistently across guard and policy engine."""
+        self.manifest_guard.update_config(cfg)
+        pol_cfg = self.policy_engine.config.model_copy(
+            update={"manifest_lock": self.manifest_guard.config}
+        )
+        self.policy_engine.update_config(pol_cfg)
+        return self.manifest_snapshot()
+
+    def update_prompt_guard_config(self, cfg: Any) -> Any:
+        """Update PromptGuard configuration and sync into GuardrailsConfig."""
+        self.prompt_guard.update_config(cfg)
+        gr_cfg = self.redactor.config.model_copy(
+            update={"prompt_guard": self.prompt_guard.config}
+        )
+        self.redactor.update_config(gr_cfg)
+        return self.prompt_guard.config
+
+    def tool_summaries(self) -> list[ToolSummary]:
+        """Return federated + composite tool summaries enriched with manifest digest status."""
+        base_summaries = self.registry.tool_summaries() + self.composite_tools.tool_summaries()
+        tools_by_name = {tool.name: (server, tool) for server, tool in self.all_tools_with_servers()}
+        enriched: list[ToolSummary] = []
+        for summary in base_summaries:
+            pair = tools_by_name.get(summary.name)
+            if pair is not None:
+                verif = self.manifest_guard.verify_tool(pair[1], server=pair[0])
+                enriched.append(
+                    summary.model_copy(
+                        update={
+                            "manifest_digest": verif.digest,
+                            "manifest_status": verif.status,
+                        }
+                    )
+                )
+            else:
+                enriched.append(summary)
+        return enriched
 
     def topology_snapshot(self) -> TopologySnapshot:
         """Return a complete live snapshot of gateway topology, pipeline stages, and metrics."""
@@ -161,6 +297,8 @@ class GatewayPipeline:
         metrics_snap = self.metrics.snapshot(upstreams)
         pol_cfg = self.policy_engine.config
         red_cfg = self.redactor.config
+        m_snap = self.manifest_snapshot()
+        chain_verif = self.audit.verify_chain()
         stages = SpineStageSummary(
             rate_limiter_enabled=self.rate_limiter.enabled,
             rate_limited_total=metrics_snap.rate_limited_requests,
@@ -177,6 +315,16 @@ class GatewayPipeline:
             presidio_redactions_total=metrics_snap.presidio_redactions_applied,
             circuit_breaker_enabled=self.circuit_breakers.config.enabled,
             open_circuits_count=self.circuit_breakers.open_count(),
+            manifest_lock_enabled=m_snap.enabled,
+            manifest_lock_mode=m_snap.mode,
+            manifest_sha256=m_snap.manifest_sha256,
+            manifest_drift_total=metrics_snap.manifest_drift_blocked,
+            prompt_guard_enabled=self.prompt_guard.config.enabled,
+            ipi_detections_total=metrics_snap.ipi_detections_total,
+            distinct_budget_enabled=self.distinct_budget.enabled,
+            bulkhead_enabled=self.bulkheads.enabled,
+            audit_chain_valid=chain_verif.valid,
+            audit_chain_head=chain_verif.head_hash,
         )
         return TopologySnapshot(
             gateway_name=self.config.server.name,
@@ -218,6 +366,14 @@ class GatewayPipeline:
         request_preview: Any = None,
         response_preview: Any = None,
         error_message: str | None = None,
+        resource_ref_hash: str | None = None,
+        manifest_digest: str | None = None,
+        manifest_status: str | None = None,
+        manifest_drift: bool = False,
+        ipi_detections: int = 0,
+        ipi_framed: bool = False,
+        ipi_blocked: bool = False,
+        distinct_budget_blocked: bool = False,
     ) -> AuditEvent:
         latency_ms = round((time.perf_counter() - started_perf) * 1000.0, 3)
         findings_list = findings or []
@@ -247,6 +403,11 @@ class GatewayPipeline:
             request_preview=self._safe_audit_preview(request_preview),
             response_preview=self._safe_audit_preview(response_preview),
             error_message=error_message,
+            resource_ref_hash=resource_ref_hash,
+            manifest_digest=manifest_digest,
+            manifest_status=manifest_status,
+            ipi_detections=ipi_detections,
+            ipi_framed=ipi_framed,
         )
         self.metrics.record(
             server=server,
@@ -255,9 +416,132 @@ class GatewayPipeline:
             redaction_count=redaction_count,
             presidio_redactions=presidio_redactions,
             opa_denied=opa_denied,
+            manifest_drift=manifest_drift,
+            ipi_detections=ipi_detections,
+            ipi_blocked=ipi_blocked,
+            distinct_budget_blocked=distinct_budget_blocked,
         )
-        self.audit.emit(event)
-        return event
+        return self.audit.emit(event)
+
+    async def invoke_upstream_internal(
+        self,
+        server_name: str,
+        original_name: str,
+        arguments: dict[str, Any],
+        ctx: RequestContext,
+    ) -> tuple[Any, SourceProvenance]:
+        """Execute an upstream subcall for a composite tool with bulkhead/circuit protection."""
+        retrieved_at = datetime.now(UTC).isoformat()
+        started = time.perf_counter()
+
+        with self.telemetry.start_span(
+            "mcp.gateway.composite.subcall",
+            traceparent=ctx.traceparent,
+            attributes={
+                "mcp.client_id": ctx.client_id,
+                "mcp.server": server_name,
+                "mcp.original_tool": original_name,
+                "mcp.correlation_id": ctx.correlation_id,
+            },
+        ) as span:
+            conn = self.registry.get(server_name)
+            if conn is None or not conn.config.enabled or conn.status != ServerStatus.CONNECTED:
+                err_msg = f"Upstream '{server_name}' is not connected"
+                self.telemetry.mark_error(span, err_msg)
+                return None, SourceProvenance(
+                    source_system=server_name,
+                    tool_called=original_name,
+                    retrieved_at_utc=retrieved_at,
+                    status="unavailable",
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=err_msg,
+                )
+
+            breaker = self.circuit_breakers.get(server_name)
+            cb_allowed, cb_retry = breaker.allow_request()
+            if not cb_allowed:
+                err_msg = f"Circuit breaker OPEN for '{server_name}' (retry in {cb_retry:.2f}s)"
+                self.telemetry.mark_error(span, err_msg)
+                return None, SourceProvenance(
+                    source_system=server_name,
+                    tool_called=original_name,
+                    retrieved_at_utc=retrieved_at,
+                    status="circuit_open",
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=err_msg,
+                )
+
+            try:
+                async with self.bulkheads.acquire(server_name):
+                    raw_res = await conn.call_tool(original_name, arguments)
+            except BulkheadFullError as exc:
+                self.telemetry.mark_error(span, str(exc))
+                return None, SourceProvenance(
+                    source_system=server_name,
+                    tool_called=original_name,
+                    retrieved_at_utc=retrieved_at,
+                    status="unavailable",
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=str(exc),
+                )
+            except TimeoutError:
+                err_msg = f"Timeout calling '{original_name}' on '{server_name}'"
+                breaker.record_failure(err_msg)
+                self.telemetry.mark_error(span, err_msg)
+                return None, SourceProvenance(
+                    source_system=server_name,
+                    tool_called=original_name,
+                    retrieved_at_utc=retrieved_at,
+                    status="timeout",
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=err_msg,
+                )
+            except Exception as exc:
+                err_msg = f"Subcall '{original_name}' on '{server_name}' failed: {exc}"
+                breaker.record_failure(err_msg)
+                self.telemetry.mark_error(span, err_msg)
+                return None, SourceProvenance(
+                    source_system=server_name,
+                    tool_called=original_name,
+                    retrieved_at_utc=retrieved_at,
+                    status="error",
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=err_msg,
+                )
+
+            if raw_res.is_error:
+                err_msg = _extract_error_text(raw_res)
+                if self.circuit_breakers.config.trip_on_tool_error:
+                    breaker.record_failure(err_msg)
+                else:
+                    breaker.record_success()
+                self.telemetry.mark_error(span, err_msg)
+                return None, SourceProvenance(
+                    source_system=server_name,
+                    tool_called=original_name,
+                    retrieved_at_utc=retrieved_at,
+                    status="error",
+                    latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    error=err_msg,
+                )
+
+            breaker.record_success()
+            payload = parse_call_result_payload(raw_res)
+            as_of_date = extract_as_of_date(payload)
+            age_days = compute_data_age_days(as_of_date)
+            stale_threshold = self.composite_tools.config.staleness_threshold_days
+            is_stale = bool(age_days is not None and age_days > stale_threshold)
+            self.telemetry.mark_ok(span)
+            return payload, SourceProvenance(
+                source_system=server_name,
+                tool_called=original_name,
+                as_of_date=as_of_date,
+                retrieved_at_utc=retrieved_at,
+                data_age_days=age_days,
+                is_stale=is_stale,
+                status="ok",
+                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+            )
 
     async def list_tools(self, ctx: RequestContext | None = None) -> types.ListToolsResult:
         ctx = ctx or get_request_context()
@@ -268,7 +552,7 @@ class GatewayPipeline:
             attributes={"mcp.client_id": ctx.client_id, "mcp.method": "tools/list"},
         ) as span:
             trace_id, span_id = self.telemetry.span_ids(span)
-            tools = [gw_tool for _, _, gw_tool in self.registry.federated_tools()]
+            tools = [gw_tool for _, gw_tool in self.all_tools_with_servers()]
             span.set_attribute("mcp.tool_count", len(tools))
             self.telemetry.mark_ok(span)
             self._record_event(
@@ -387,40 +671,68 @@ class GatewayPipeline:
         ) as span:
             trace_id, span_id = self.telemetry.span_ids(span)
 
-            found = self.registry.find_tool(namespaced_name)
-            if found is None:
-                parsed = self.registry.parse_namespaced_name(namespaced_name)
-                srv_name = parsed[0].name if parsed else None
-                orig_name = parsed[1] if parsed else namespaced_name
-                err_msg = f"Unknown federated tool: {namespaced_name}"
-                self.telemetry.mark_error(span, err_msg)
-                result = types.CallToolResult(
-                    content=[types.TextContent(type="text", text=err_msg)],
-                    is_error=True,
-                )
-                event = self._record_event(
-                    ctx=ctx,
-                    trace_id=trace_id,
-                    span_id=span_id,
-                    method="tools/call",
-                    server=srv_name,
-                    target_name=namespaced_name,
-                    original_name=orig_name,
-                    status=AuditStatus.ERROR,
-                    started_perf=started,
-                    request_preview=arguments,
-                    response_preview=_summarize_call_result(result),
-                    error_message=err_msg,
-                )
-                return result, event
+            comp_found = self.composite_tools.find_tool(namespaced_name)
+            conn = None
+            is_composite = False
+            if comp_found is not None:
+                is_composite = True
+                server_name, gw_tool, comp_spec = comp_found
+                original_name = comp_spec.name
+            else:
+                found = self.registry.find_tool(namespaced_name)
+                if found is None:
+                    parsed = self.registry.parse_namespaced_name(namespaced_name)
+                    srv_name = parsed[0].name if parsed else None
+                    orig_name = parsed[1] if parsed else namespaced_name
+                    err_msg = f"Unknown federated tool: {namespaced_name}"
+                    self.telemetry.mark_error(span, err_msg)
+                    result = types.CallToolResult(
+                        content=[types.TextContent(type="text", text=err_msg)],
+                        is_error=True,
+                    )
+                    event = self._record_event(
+                        ctx=ctx,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        method="tools/call",
+                        server=srv_name,
+                        target_name=namespaced_name,
+                        original_name=orig_name,
+                        status=AuditStatus.ERROR,
+                        started_perf=started,
+                        request_preview=arguments,
+                        response_preview=_summarize_call_result(result),
+                        error_message=err_msg,
+                    )
+                    return result, event
 
-            conn, raw_tool = found
-            server_name = conn.name
-            original_name = raw_tool.name
+                conn, raw_tool = found
+                server_name = conn.name
+                original_name = raw_tool.name
+                # Build exact namespaced tool descriptor used for canonical manifest digest
+                gw_tool = next(
+                    (
+                        fed_tool
+                        for _, raw_candidate, fed_tool in self.registry.federated_tools()
+                        if raw_candidate.name == raw_tool.name and fed_tool.name == namespaced_name
+                    ),
+                    raw_tool.model_copy(update={"name": namespaced_name}),
+                )
+
             span.set_attribute("mcp.server", server_name)
             span.set_attribute("mcp.original_tool", original_name)
+            span.set_attribute("mcp.composite", is_composite)
 
-            # 1. Rate Limiter
+            raw_resource_id = extract_resource_id(
+                arguments, self.distinct_budget.config.resource_keys
+            )
+            res_ref_hash = (
+                hash_resource_ref(ctx.client_id, raw_resource_id)
+                if raw_resource_id is not None
+                else None
+            )
+
+            # 1. Hierarchical Rate Limiter
             rl = self.rate_limiter.check(ctx.client_id, server_name)
             if not rl.allowed:
                 err_msg = (
@@ -446,10 +758,49 @@ class GatewayPipeline:
                     request_preview=arguments,
                     response_preview=_summarize_call_result(result),
                     error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
                 )
                 return result, event
 
-            # 2. Policy, OPA Rego & Argument Guardrails
+            # 1b. Distinct-Resource Anti-Scraping Budget
+            budget = self.distinct_budget.check(ctx.client_id, server_name, arguments)
+            if budget.resource_ref_hash is not None:
+                res_ref_hash = budget.resource_ref_hash
+            if not budget.allowed:
+                err_msg = (
+                    f"Distinct-resource budget exceeded for '{server_name}' "
+                    f"(limit={budget.limit} per {int(budget.window_seconds)}s). "
+                    f"Retry after {budget.retry_after_seconds:.2f}s"
+                )
+                span.set_attribute("gateway.distinct_budget.exceeded", True)
+                self.telemetry.mark_error(span, err_msg)
+                result = types.CallToolResult(
+                    content=[types.TextContent(type="text", text=err_msg)],
+                    is_error=True,
+                )
+                event = self._record_event(
+                    ctx=ctx,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    method="tools/call",
+                    server=server_name,
+                    target_name=namespaced_name,
+                    original_name=original_name,
+                    status=AuditStatus.RATE_LIMITED,
+                    started_perf=started,
+                    request_preview=arguments,
+                    response_preview=_summarize_call_result(result),
+                    error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
+                    distinct_budget_blocked=True,
+                )
+                return result, event
+
+            # 2. Manifest Lock Verification, Policy Rules, OPA Rego & Argument Guardrails
+            manifest_verif = self.manifest_guard.verify_tool(gw_tool, server=server_name)
+            span.set_attribute("gateway.manifest.digest", manifest_verif.digest[:16])
+            span.set_attribute("gateway.manifest.status", manifest_verif.status)
+
             decision = await self.policy_engine.evaluate_async(
                 method="tools/call",
                 client_id=ctx.client_id,
@@ -457,7 +808,11 @@ class GatewayPipeline:
                 target_name=original_name,
                 namespaced_name=namespaced_name,
                 arguments=arguments,
-                tool_annotations=raw_tool.annotations,
+                tool_annotations=gw_tool.annotations,
+                manifest_validated=manifest_verif.validated,
+                manifest_status=manifest_verif.status,
+                manifest_digest=manifest_verif.digest,
+                manifest_findings=manifest_verif.findings,
             )
             span.set_attribute("gateway.policy.allowed", decision.allowed)
             span.set_attribute("gateway.policy.would_block", decision.would_block)
@@ -467,9 +822,12 @@ class GatewayPipeline:
                 )
                 span.set_attribute("gateway.opa.allow", bool(decision.opa_decision.get("allow", True)))
             if not decision.allowed:
+                is_manifest_block = decision.blocked_by == "manifest_guard" or (
+                    not manifest_verif.validated and decision.blocked_by == "opa_rego"
+                )
                 status = (
                     AuditStatus.BLOCKED_POLICY
-                    if decision.blocked_by in ("policy_rule", "opa_rego")
+                    if decision.blocked_by in ("policy_rule", "opa_rego", "manifest_guard")
                     else AuditStatus.BLOCKED_GUARDRAIL
                 )
                 err_msg = f"Blocked by gateway spine: {decision.reason}"
@@ -492,6 +850,10 @@ class GatewayPipeline:
                     request_preview=arguments,
                     response_preview=_summarize_call_result(result),
                     error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
+                    manifest_digest=manifest_verif.digest,
+                    manifest_status=manifest_verif.status,
+                    manifest_drift=is_manifest_block,
                 )
                 return result, event
 
@@ -528,18 +890,64 @@ class GatewayPipeline:
                         request_preview=arguments,
                         response_preview=_summarize_call_result(result),
                         error_message=err_msg,
+                        resource_ref_hash=res_ref_hash,
+                        manifest_digest=manifest_verif.digest,
+                        manifest_status=manifest_verif.status,
                     )
                     return result, event
 
-            # 4. Circuit Breaker
-            breaker = self.circuit_breakers.get(server_name)
-            cb_allowed, cb_retry = breaker.allow_request()
-            if not cb_allowed:
-                err_msg = (
-                    f"Circuit breaker OPEN for upstream '{server_name}'. "
-                    f"Retry after {cb_retry:.2f}s"
-                )
-                span.set_attribute("gateway.circuit_open", True)
+            # 4. Circuit Breaker & Concurrency Bulkhead Execution
+            breaker = None if is_composite else self.circuit_breakers.get(server_name)
+            if breaker is not None:
+                cb_allowed, cb_retry = breaker.allow_request()
+                if not cb_allowed:
+                    err_msg = (
+                        f"Circuit breaker OPEN for upstream '{server_name}'. "
+                        f"Retry after {cb_retry:.2f}s"
+                    )
+                    span.set_attribute("gateway.circuit_open", True)
+                    self.telemetry.mark_error(span, err_msg)
+                    result = types.CallToolResult(
+                        content=[types.TextContent(type="text", text=err_msg)],
+                        is_error=True,
+                    )
+                    event = self._record_event(
+                        ctx=ctx,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        method="tools/call",
+                        server=server_name,
+                        target_name=namespaced_name,
+                        original_name=original_name,
+                        status=AuditStatus.CIRCUIT_OPEN,
+                        started_perf=started,
+                        policy_decision=decision,
+                        findings=in_findings,
+                        request_preview=forwarded_args,
+                        response_preview=_summarize_call_result(result),
+                        error_message=err_msg,
+                        resource_ref_hash=res_ref_hash,
+                        manifest_digest=manifest_verif.digest,
+                        manifest_status=manifest_verif.status,
+                    )
+                    return result, event
+
+            # 5. Execute composite fan-out or downstream upstream call behind bulkhead semaphore
+            try:
+                async with self.bulkheads.acquire(server_name):
+                    if is_composite:
+                        raw_result = await self.composite_tools.execute(
+                            original_name,
+                            forwarded_args or {},
+                            invoker=self.invoke_upstream_internal,
+                            ctx=ctx,
+                        )
+                    else:
+                        assert conn is not None
+                        raw_result = await conn.call_tool(original_name, forwarded_args or {})
+            except BulkheadFullError as exc:
+                err_msg = str(exc)
+                span.set_attribute("gateway.bulkhead_rejected", True)
                 self.telemetry.mark_error(span, err_msg)
                 result = types.CallToolResult(
                     content=[types.TextContent(type="text", text=err_msg)],
@@ -553,20 +961,20 @@ class GatewayPipeline:
                     server=server_name,
                     target_name=namespaced_name,
                     original_name=original_name,
-                    status=AuditStatus.CIRCUIT_OPEN,
+                    status=AuditStatus.BULKHEAD_REJECTED,
                     started_perf=started,
                     policy_decision=decision,
                     findings=in_findings,
                     request_preview=forwarded_args,
                     response_preview=_summarize_call_result(result),
                     error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
+                    manifest_digest=manifest_verif.digest,
+                    manifest_status=manifest_verif.status,
                 )
                 return result, event
-
-            # 5. Execute downstream call
-            try:
-                raw_result = await conn.call_tool(original_name, forwarded_args or {})
             except TimeoutError:
+                assert conn is not None and breaker is not None
                 err_msg = (
                     f"Upstream '{server_name}' timed out after "
                     f"{conn.config.timeout_seconds}s calling '{original_name}'"
@@ -592,11 +1000,15 @@ class GatewayPipeline:
                     request_preview=forwarded_args,
                     response_preview=_summarize_call_result(result),
                     error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
+                    manifest_digest=manifest_verif.digest,
+                    manifest_status=manifest_verif.status,
                 )
                 return result, event
             except Exception as exc:
                 err_msg = f"Upstream '{server_name}' execution failed: {exc}"
-                breaker.record_failure(err_msg)
+                if breaker is not None:
+                    breaker.record_failure(err_msg)
                 self.telemetry.mark_error(span, err_msg)
                 result = types.CallToolResult(
                     content=[types.TextContent(type="text", text=err_msg)],
@@ -617,6 +1029,9 @@ class GatewayPipeline:
                     request_preview=forwarded_args,
                     response_preview=_summarize_call_result(result),
                     error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
+                    manifest_digest=manifest_verif.digest,
+                    manifest_status=manifest_verif.status,
                 )
                 return result, event
 
@@ -625,13 +1040,15 @@ class GatewayPipeline:
             if raw_result.is_error:
                 err_msg = _extract_error_text(raw_result)
                 status = AuditStatus.ERROR
-                if self.circuit_breakers.config.trip_on_tool_error:
-                    breaker.record_failure(err_msg)
-                else:
-                    breaker.record_success()
+                if breaker is not None:
+                    if self.circuit_breakers.config.trip_on_tool_error:
+                        breaker.record_failure(err_msg)
+                    else:
+                        breaker.record_success()
                 self.telemetry.mark_error(span, err_msg)
             else:
-                breaker.record_success()
+                if breaker is not None:
+                    breaker.record_success()
                 status = AuditStatus.OK
                 self.telemetry.mark_ok(span)
 
@@ -661,15 +1078,79 @@ class GatewayPipeline:
                     request_preview=forwarded_args,
                     response_preview=_summarize_call_result(result),
                     error_message=err_msg,
+                    resource_ref_hash=res_ref_hash,
+                    manifest_digest=manifest_verif.digest,
+                    manifest_status=manifest_verif.status,
                 )
                 return result, event
 
             all_findings = in_findings + out_findings
+
+            # 7. Prompt Guard IPI Sanitizer, Random-Nonce Framing & Post-Scan OPA Policy
+            framed_result, ipi_summary = self.prompt_guard.protect_call_tool_result(
+                redacted_result, server=server_name
+            )
+            ipi_blocked = False
+            post_block_reason: str | None = None
+            if ipi_summary.detections_total > 0 and self.policy_engine.config.opa.enabled:
+                post_opa = await self.policy_engine.opa.evaluate(
+                    {
+                        "method": "tools/post_scan",
+                        "client_id": ctx.client_id,
+                        "server": server_name,
+                        "tool": {"name": original_name, "namespaced_name": namespaced_name},
+                        "ipi_detections": ipi_summary.detections_total,
+                        "ipi_rule_counts": ipi_summary.rule_counts,
+                    }
+                )
+                if not post_opa.allow:
+                    post_block_reason = (
+                        post_opa.reasons[0]
+                        if post_opa.reasons
+                        else "Blocked by OPA post-scan IPI policy"
+                    )
+            if ipi_summary.action == "block" and post_block_reason is None:
+                cats = ", ".join(sorted(ipi_summary.rule_counts.keys()))
+                post_block_reason = f"Blocked by Prompt Guard IPI policy (detected: {cats})"
+
+            if post_block_reason is not None and self.policy_engine.config.mode.value == "enforce":
+                ipi_blocked = True
+                self.telemetry.mark_error(span, post_block_reason)
+                blocked_res = types.CallToolResult(
+                    content=[types.TextContent(type="text", text=post_block_reason)],
+                    is_error=True,
+                )
+                event = self._record_event(
+                    ctx=ctx,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    method="tools/call",
+                    server=server_name,
+                    target_name=namespaced_name,
+                    original_name=original_name,
+                    status=AuditStatus.BLOCKED_GUARDRAIL,
+                    started_perf=started,
+                    policy_decision=decision,
+                    findings=all_findings,
+                    request_preview=forwarded_args,
+                    response_preview=_summarize_call_result(blocked_res),
+                    error_message=post_block_reason,
+                    resource_ref_hash=res_ref_hash,
+                    manifest_digest=manifest_verif.digest,
+                    manifest_status=manifest_verif.status,
+                    ipi_detections=ipi_summary.detections_total,
+                    ipi_framed=False,
+                    ipi_blocked=True,
+                )
+                return blocked_res, event
+
             span.set_attribute("gateway.redactions", sum(f.count for f in all_findings))
             span.set_attribute(
                 "gateway.presidio.redactions",
                 sum(f.count for f in all_findings if f.engine == "presidio"),
             )
+            span.set_attribute("gateway.ipi.detections", ipi_summary.detections_total)
+            span.set_attribute("gateway.ipi.framed", ipi_summary.framed)
 
             event = self._record_event(
                 ctx=ctx,
@@ -684,10 +1165,16 @@ class GatewayPipeline:
                 policy_decision=decision,
                 findings=all_findings,
                 request_preview=forwarded_args,
-                response_preview=_summarize_call_result(redacted_result),
+                response_preview=_summarize_call_result(framed_result),
                 error_message=err_msg,
+                resource_ref_hash=res_ref_hash,
+                manifest_digest=manifest_verif.digest,
+                manifest_status=manifest_verif.status,
+                ipi_detections=ipi_summary.detections_total,
+                ipi_framed=ipi_summary.framed,
+                ipi_blocked=ipi_blocked,
             )
-            return redacted_result, event
+            return framed_result, event
 
     async def read_resource(
         self, uri: str, ctx: RequestContext | None = None

@@ -86,6 +86,22 @@ resilience:
     recovery_timeout_seconds: 15.0
     half_open_max_calls: 1
     trip_on_tool_error: true
+  distinct_resource_budget:
+    enabled: true
+    max_distinct_per_window: 50
+    window_seconds: 3600.0
+    resource_keys:
+      - "household_id"
+      - "account_id"
+    target_servers:
+      - "salesforce"
+      - "orion"
+      - "zocks"
+      - "composite"
+  bulkhead:
+    enabled: true
+    max_concurrent_per_server: 16
+    acquire_timeout_seconds: 5.0
 
 policies:
   mode: enforce
@@ -143,6 +159,14 @@ policies:
         - "sre-admin"
       denied_clients: []
       denied_tools: []
+      hard_block_ipi_categories: []
+  manifest_lock:
+    enabled: true
+    mode: "warn"
+    lockfile_path: null
+    pinned_digests: {}
+    check_description_poisoning: true
+    max_description_chars: 2000
 
 guardrails:
   enabled: true
@@ -184,6 +208,9 @@ guardrails:
       - "US_DRIVER_LICENSE"
       - "MEDICAL_LICENSE"
       - "NRP"
+      - "US_ABA_ROUTING"
+      - "US_EIN_TIN"
+      - "CUSTODIAN_ACCOUNT"
     allow_list:
       - "MCP"
       - "FastAPI"
@@ -204,6 +231,19 @@ guardrails:
     remote_anonymizer_url: "${GATEWAY_PRESIDIO_ANONYMIZER_URL:-http://127.0.0.1:5002}"
     timeout_seconds: 3.0
     fail_mode: "fallback_embedded"
+  prompt_guard:
+    enabled: true
+    untrusted_servers:
+      - "zocks"
+      - "composite"
+    frame_untrusted_outputs: true
+    action_on_detection: "sanitize_and_frame"
+    hard_block_categories: []
+
+composite_tools:
+  enabled: true
+  namespace: "composite"
+  staleness_threshold_days: 7
 
 observability:
   audit_buffer_size: 2000

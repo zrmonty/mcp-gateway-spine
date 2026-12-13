@@ -179,7 +179,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         return 1
     print(
         f"OK: {config_path} | upstreams={len(cfg.upstreams)} "
-        f"| policy_mode={cfg.policies.mode.value} | guardrails={cfg.guardrails.enabled}"
+        f"| composite={cfg.composite_tools.enabled} "
+        f"| policy_mode={cfg.policies.mode.value} "
+        f"| manifest_lock={cfg.policies.manifest_lock.mode} "
+        f"| guardrails={cfg.guardrails.enabled} "
+        f"| prompt_guard={cfg.guardrails.prompt_guard.enabled}"
     )
     return 0
 

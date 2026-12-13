@@ -13,6 +13,7 @@ import mcp.types as types
 
 from ..config import GuardrailsConfig
 from ..models import RedactionFinding
+from .financial_recognizers import is_valid_luhn, normalize_for_pii_scan
 from .presidio import PresidioEngine
 
 logger = logging.getLogger(__name__)
@@ -20,20 +21,7 @@ logger = logging.getLogger(__name__)
 
 def _luhn_valid(number_str: str) -> bool:
     """Validate candidate credit card digits with Luhn checksum."""
-    digits = [int(ch) for ch in number_str if ch.isdigit()]
-    if len(digits) < 13 or len(digits) > 19:
-        return False
-    if len(set(digits)) == 1:
-        return False
-    checksum = 0
-    parity = len(digits) % 2
-    for idx, digit in enumerate(digits):
-        if idx % 2 == parity:
-            digit *= 2
-            if digit > 9:
-                digit -= 9
-        checksum += digit
-    return checksum % 10 == 0
+    return is_valid_luhn(number_str)
 
 
 def _mask_preview(raw: str) -> str:
@@ -182,7 +170,7 @@ class RedactionEngine:
         custom: list[tuple[str, re.Pattern[str]]],
     ) -> tuple[str, list[RedactionFinding]]:
         findings_map: dict[str, list[str]] = {}
-        current = text
+        current = normalize_for_pii_scan(text)
 
         def _apply_spec(
             spec_category: str,

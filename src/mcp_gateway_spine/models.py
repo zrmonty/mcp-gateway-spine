@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -63,6 +63,7 @@ class AuditStatus(StrEnum):
     BLOCKED_GUARDRAIL = "blocked_guardrail"
     RATE_LIMITED = "rate_limited"
     CIRCUIT_OPEN = "circuit_open"
+    BULKHEAD_REJECTED = "bulkhead_rejected"
     TIMEOUT = "timeout"
 
 
@@ -79,6 +80,9 @@ class ToolSummary(BaseModel):
     destructive: bool = False
     idempotent: bool = False
     open_world: bool = False
+    manifest_digest: str | None = None
+    manifest_status: str | None = None
+    is_composite: bool = False
 
 
 class ResourceSummary(BaseModel):
@@ -157,6 +161,66 @@ class RedactionFinding(BaseModel):
     score: float | None = None
 
 
+class ToolManifestVerification(BaseModel):
+    """Integrity and poison-check outcome for a single MCP tool definition."""
+
+    tool_name: str
+    server: str
+    digest: str
+    expected_digest: str | None = None
+    status: Literal["verified", "unpinned", "drifted", "poisoned"]
+    validated: bool = True
+    findings: list[str] = Field(default_factory=list)
+
+
+class ManifestSnapshot(BaseModel):
+    """Aggregate SHA-256 tool manifest verification snapshot."""
+
+    enabled: bool
+    mode: str
+    manifest_sha256: str
+    lockfile_path: str | None = None
+    total_tools: int
+    verified_count: int
+    unpinned_count: int
+    drifted_count: int
+    poisoned_count: int
+    tools: list[ToolManifestVerification] = Field(default_factory=list)
+
+
+class IPIScanSummary(BaseModel):
+    """Metadata summary from deterministic indirect prompt injection inspection."""
+
+    scanned: bool = False
+    detections_total: int = 0
+    rule_counts: dict[str, int] = Field(default_factory=dict)
+    stripped_unicode_count: int = 0
+    action: str = "allow"
+    framed: bool = False
+    nonce: str | None = None
+
+
+class AuditChainVerification(BaseModel):
+    """Verification outcome for the per-instance SHA-256 audit receipt hash chain."""
+
+    valid: bool
+    verified_count: int
+    instance_id: str
+    head_hash: str
+    first_broken_seq: int | None = None
+    error: str | None = None
+
+
+class BulkheadSnapshot(BaseModel):
+    """Live concurrency bulkhead telemetry for a single target server."""
+
+    server: str
+    max_concurrent: int
+    in_flight: int
+    total_acquired: int
+    total_rejected: int
+
+
 class PolicyDecision(BaseModel):
     """Outcome from evaluating policy and argument inspection rules."""
 
@@ -190,6 +254,15 @@ class AuditEvent(BaseModel):
     request_preview: Any = None
     response_preview: Any = None
     error_message: str | None = None
+    chain_seq: int = 0
+    instance_id: str = ""
+    prev_hash: str = ""
+    receipt_hash: str = ""
+    resource_ref_hash: str | None = None
+    manifest_digest: str | None = None
+    manifest_status: str | None = None
+    ipi_detections: int = 0
+    ipi_framed: bool = False
 
 
 class SpanSnapshot(BaseModel):
@@ -246,6 +319,11 @@ class GatewayMetricsSnapshot(BaseModel):
     timeout_requests: int = 0
     redactions_applied: int = 0
     presidio_redactions_applied: int = 0
+    manifest_drift_blocked: int = 0
+    ipi_detections_total: int = 0
+    ipi_blocked_requests: int = 0
+    distinct_budget_blocked: int = 0
+    bulkhead_rejected_requests: int = 0
     avg_latency_ms: float = 0.0
     p50_latency_ms: float = 0.0
     p95_latency_ms: float = 0.0
@@ -272,6 +350,16 @@ class SpineStageSummary(BaseModel):
     presidio_redactions_total: int = 0
     circuit_breaker_enabled: bool = True
     open_circuits_count: int = 0
+    manifest_lock_enabled: bool = True
+    manifest_lock_mode: str = "warn"
+    manifest_sha256: str = ""
+    manifest_drift_total: int = 0
+    prompt_guard_enabled: bool = True
+    ipi_detections_total: int = 0
+    distinct_budget_enabled: bool = True
+    bulkhead_enabled: bool = True
+    audit_chain_valid: bool = True
+    audit_chain_head: str = ""
 
 
 class TopologySnapshot(BaseModel):
